@@ -8,7 +8,8 @@ const state = {
   recording: false,
   samples: [],
   sampleCount: 0,
-  stutters: 0
+  stutters: 0,
+  optimizationActive: false
 };
 
 const format = (value, digits = 1) => value === null || value === undefined || !Number.isFinite(Number(value)) ? "—" : Number(value).toFixed(digits);
@@ -26,6 +27,8 @@ function setRecording(recording) {
   el("refreshButton").disabled = recording;
   el("processSelect").disabled = recording;
   el("inspectButton").disabled = recording || !state.selectedPid;
+  el("optimizeButton").disabled = recording || !state.selectedPid || state.optimizationActive;
+  el("rollbackButton").disabled = recording || !state.selectedPid || !state.optimizationActive;
   setStatus(recording ? "Идёт запись" : state.selectedPid ? "Процесс выбран" : "Ожидание процесса", recording ? "recording" : state.selectedPid ? "online" : "");
 }
 
@@ -111,6 +114,7 @@ async function inspectTarget() {
     const info = await invoke("inspect_target", { pid: state.selectedPid });
     renderStaticInfo(info);
     setStatus("Процесс проверен", "online");
+    await refreshOptimizationState();
   } catch (error) {
     el("selectedPath").textContent = String(error);
     setStatus("Не удалось прочитать процесс");
@@ -123,6 +127,8 @@ function updateMetrics(m) {
   el("lowFpsValue").textContent = format(m.low1Fps, 1);
   el("frameValue").textContent = format(m.frametimeMs, 2);
   el("coreValue").textContent = format(m.maxCorePercent, 1);
+  el("threadValue").textContent = format(m.topThreadCpuPercent, 1);
+  el("threadIdValue").textContent = m.topThreadId ?? "—";
   el("cpuTotalValue").textContent = format(m.cpuTotalPercent, 1) + "%";
   el("gpuValue").textContent = format(m.gpuPercent, 1);
   el("gpuClockValue").textContent = m.gpuClockMhz === null ? "—" : format(m.gpuClockMhz, 0) + " МГц";
@@ -190,6 +196,52 @@ function drawChart() {
   drawLine("frame", maxFrame, "#72afd9");
 }
 
+async function refreshOptimizationState() {
+  if (!state.selectedPid) return;
+  try {
+    const result = await invoke("get_optimization_state", { pid: state.selectedPid });
+    state.optimizationActive = Boolean(result.active);
+    el("optimizationStatus").textContent = result.message;
+    el("optimizationStatus").classList.toggle("active", state.optimizationActive);
+    setRecording(state.recording);
+  } catch (error) {
+    state.optimizationActive = false;
+    el("optimizationStatus").textContent = String(error);
+    setRecording(state.recording);
+  }
+}
+
+async function optimizeSelected() {
+  if (!state.selectedPid) return;
+  el("optimizeButton").disabled = true;
+  el("optimizationStatus").textContent = "Создание резервных копий и применение параметров...";
+  try {
+    const result = await invoke("optimize_process", { pid: state.selectedPid });
+    state.optimizationActive = true;
+    el("optimizationStatus").textContent = result.message + " Ядра: " + result.allowedCores + ". " + result.enginefixStatus + ". Профиль: " + result.profilePath;
+    el("optimizationStatus").classList.add("active");
+    await inspectTarget();
+  } catch (error) {
+    el("optimizationStatus").textContent = String(error);
+  }
+  setRecording(state.recording);
+}
+
+async function rollbackSelected() {
+  if (!state.selectedPid) return;
+  el("rollbackButton").disabled = true;
+  try {
+    const message = await invoke("rollback_process_optimization", { pid: state.selectedPid });
+    state.optimizationActive = false;
+    el("optimizationStatus").textContent = message;
+    el("optimizationStatus").classList.remove("active");
+    await inspectTarget();
+  } catch (error) {
+    el("optimizationStatus").textContent = String(error);
+  }
+  setRecording(state.recording);
+}
+
 async function startRecording() {
   if (!state.selectedPid) return;
   try {
@@ -231,12 +283,15 @@ el("processSelect").addEventListener("change", async event => {
   state.selectedPid = Number.isFinite(pid) && pid > 0 ? pid : null;
   const process = state.processes.find(p => p.pid === state.selectedPid);
   el("selectedPath").textContent = process?.exePath || "Выберите процесс";
+  state.optimizationActive = false;
   setRecording(false);
   if (state.selectedPid) await inspectTarget();
   else setStatus("Ожидание процесса");
 });
 el("startButton").addEventListener("click", startRecording);
 el("stopButton").addEventListener("click", stopRecording);
+el("optimizeButton").addEventListener("click", optimizeSelected);
+el("rollbackButton").addEventListener("click", rollbackSelected);
 el("logsButton").addEventListener("click", () => invoke("open_logs_folder").catch(error => {
   el("analysisText").textContent = String(error);
 }));

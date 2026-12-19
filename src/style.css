@@ -91,3 +91,10 @@ footer { display: flex; justify-content: space-between; gap: 16px; padding: 18px
   .process-meta { grid-template-columns: repeat(3,minmax(0,1fr)); }
   .metrics-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
+.button-optimizer { background: #394b3d; border-color: #52745c; color: #def1e3; }
+.button-optimizer:hover:not(:disabled) { background: #47614d; }
+.button-rollback { background: #4a3330; border-color: #76504a; color: #f0d7d1; }
+.button-rollback:hover:not(:disabled) { background: #62413c; }
+.optimization-status { margin-top: 10px; padding: 10px 12px; border: 1px solid #2b3a4b; border-radius: 9px; color: #9eacbc; background: rgba(9,15,23,.5); font-size: 11px; line-height: 1.5; }
+.optimization-status.active { color: #a9dfbf; border-color: #42644e; background: rgba(38,76,51,.24); }
+.thread-card { border-color: #3a4d5e; }

@@ -1,15 +1,16 @@
 use chrono::Local;
-use csv::Writer;
+use csv::{Writer, WriterBuilder};
 use goblin::Object;
 use nvml_wrapper::enum_wrappers::device::Clock;
 use nvml_wrapper::enums::device::UsedGpuMemory;
 use nvml_wrapper::Nvml;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -17,17 +18,18 @@ use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use tauri::{AppHandle, Emitter};
 use wmi::{WMIConnection};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HMODULE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W,
-    TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+    CreateToolhelp32Snapshot, Thread32First, Thread32Next, THREADENTRY32, TH32CS_SNAPTHREAD,
 };
 use windows_sys::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    EnumProcessModulesEx, GetModuleFileNameExW, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    PROCESS_MEMORY_COUNTERS_EX, LIST_MODULES_ALL,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessAffinityMask, GetProcessIoCounters, GetPriorityClass, OpenProcess,
-    IO_COUNTERS, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    GetProcessAffinityMask, GetProcessIoCounters, GetPriorityClass, GetThreadTimes, OpenProcess,
+    OpenThread, IO_COUNTERS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION, PROCESS_VM_READ, THREAD_QUERY_INFORMATION,
 };
 
 #[derive(Clone, Serialize)]
@@ -72,15 +74,17 @@ pub struct LiveMetrics {
     pub cpu_total_percent: f64,
     pub process_cpu_percent: f64,
     pub max_core_percent: f64,
+    pub top_thread_id: Option<u32>,
+    pub top_thread_cpu_percent: Option<f64>,
     pub working_set_mb: f64,
-    pub private_bytes_mb: f64,
+    pub private_bytes_mb: Option<f64>,
     pub gpu_percent: Option<f64>,
     pub gpu_vram_mb: Option<f64>,
     pub process_gpu_vram_mb: Option<f64>,
     pub gpu_clock_mhz: Option<f64>,
-    pub disk_read_mb_s: f64,
-    pub disk_write_mb_s: f64,
-    pub page_faults_sec: f64,
+    pub disk_read_mb_s: Option<f64>,
+    pub disk_write_mb_s: Option<f64>,
+    pub page_faults_sec: Option<f64>,
     pub affinity: String,
     pub priority: String,
     pub stutter_count: usize,
@@ -98,9 +102,11 @@ pub struct StutterEvent {
     pub max_core_percent: f64,
     pub gpu_percent: Option<f64>,
     pub working_set_mb: f64,
-    pub disk_read_mb_s: f64,
-    pub disk_write_mb_s: f64,
-    pub page_faults_sec: f64,
+    pub disk_read_mb_s: Option<f64>,
+    pub disk_write_mb_s: Option<f64>,
+    pub page_faults_sec: Option<f64>,
+    pub top_thread_id: Option<u32>,
+    pub top_thread_cpu_percent: Option<f64>,
     pub reason: String,
 }
 
@@ -131,12 +137,17 @@ struct GpuMemoryCounter {
 
 struct NativeSample {
     working_set_mb: f64,
-    private_bytes_mb: f64,
-    page_faults: u64,
-    read_bytes: u64,
-    write_bytes: u64,
+    private_bytes_mb: Option<f64>,
+    page_faults: Option<u64>,
+    read_bytes: Option<u64>,
+    write_bytes: Option<u64>,
     affinity: String,
     priority: String,
+}
+
+enum PresentMonMessage {
+    Output(String),
+    Error(String),
 }
 
 struct GpuSample {
@@ -155,10 +166,18 @@ struct Aggregate {
     gpu_samples: usize,
     max_core_peak: f64,
     working_set_peak: f64,
-    private_peak: f64,
-    read_peak: f64,
-    write_peak: f64,
-    page_faults_peak: f64,
+    private_peak: Option<f64>,
+    read_peak: Option<f64>,
+    write_peak: Option<f64>,
+    page_faults_peak: Option<f64>,
+    private_samples: usize,
+    read_samples: usize,
+    write_samples: usize,
+    page_fault_samples: usize,
+    top_thread_cpu_peak: Option<f64>,
+    top_thread_cpu_sum: f64,
+    top_thread_cpu_samples: usize,
+    frames: usize,
 }
 
 impl Aggregate {
@@ -171,10 +190,18 @@ impl Aggregate {
             gpu_samples: 0,
             max_core_peak: 0.0,
             working_set_peak: 0.0,
-            private_peak: 0.0,
-            read_peak: 0.0,
-            write_peak: 0.0,
-            page_faults_peak: 0.0,
+            private_peak: None,
+            read_peak: None,
+            write_peak: None,
+            page_faults_peak: None,
+            private_samples: 0,
+            read_samples: 0,
+            write_samples: 0,
+            page_fault_samples: 0,
+            top_thread_cpu_peak: None,
+            top_thread_cpu_sum: 0.0,
+            top_thread_cpu_samples: 0,
+            frames: 0,
         }
     }
 
@@ -188,10 +215,27 @@ impl Aggregate {
         }
         self.max_core_peak = self.max_core_peak.max(m.max_core_percent);
         self.working_set_peak = self.working_set_peak.max(m.working_set_mb);
-        self.private_peak = self.private_peak.max(m.private_bytes_mb);
-        self.read_peak = self.read_peak.max(m.disk_read_mb_s);
-        self.write_peak = self.write_peak.max(m.disk_write_mb_s);
-        self.page_faults_peak = self.page_faults_peak.max(m.page_faults_sec);
+        if let Some(value) = m.private_bytes_mb {
+            self.private_peak = Some(self.private_peak.unwrap_or(0.0).max(value));
+            self.private_samples += 1;
+        }
+        if let Some(value) = m.disk_read_mb_s {
+            self.read_peak = Some(self.read_peak.unwrap_or(0.0).max(value));
+            self.read_samples += 1;
+        }
+        if let Some(value) = m.disk_write_mb_s {
+            self.write_peak = Some(self.write_peak.unwrap_or(0.0).max(value));
+            self.write_samples += 1;
+        }
+        if let Some(value) = m.page_faults_sec {
+            self.page_faults_peak = Some(self.page_faults_peak.unwrap_or(0.0).max(value));
+            self.page_fault_samples += 1;
+        }
+        if let Some(value) = m.top_thread_cpu_percent {
+            self.top_thread_cpu_peak = Some(self.top_thread_cpu_peak.unwrap_or(0.0).max(value));
+            self.top_thread_cpu_sum += value;
+            self.top_thread_cpu_samples += 1;
+        }
     }
 
     fn average_cpu(&self) -> f64 {
@@ -245,8 +289,18 @@ pub fn inspect_process(pid: u32) -> Result<StaticInfo, String> {
     });
     let dlls = module_names(pid);
     let hooks = detect_hooks(&dlls);
-    let override_path = exe_path.parent().unwrap_or(Path::new(".")).join("Data").join("Override");
-    let override_files = scan_override(&override_path);
+    let game_root = exe_path.parent().and_then(Path::parent).unwrap_or(Path::new("."));
+    let override_path = game_root.join("Data").join("Override");
+    let mut override_files = scan_override(&override_path);
+    let mut system_files = scan_override(exe_path.parent().unwrap_or(Path::new(".")));
+    system_files.retain(|file| file.to_ascii_lowercase().ends_with(".ini") || file.to_ascii_lowercase().ends_with(".dll") || file.to_ascii_lowercase().ends_with(".asi"));
+    for file in system_files {
+        let entry = format!("System\\{}", file);
+        if !override_files.contains(&entry) {
+            override_files.push(entry);
+        }
+    }
+    override_files.sort();
     let (architecture, large_address_aware, address_space_limit) = inspect_pe(&exe_path);
     let (affinity, priority) = native_static(pid);
     let cpu_name = system.cpus().first().map(|c| c.brand().trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Не определён".to_string());
@@ -352,59 +406,72 @@ fn detect_hooks(dlls: &[String]) -> Vec<String> {
     hooks
 }
 
-fn module_names(pid: u32) -> Vec<String> {
-    let mut names = Vec::new();
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
-    if snapshot.is_null() || snapshot as isize == -1 {
-        return names;
-    }
-    let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
-    let mut ok = unsafe { Module32FirstW(snapshot, &mut entry) } != 0;
-    while ok {
-        let end = entry.szModule.iter().position(|v| *v == 0).unwrap_or(entry.szModule.len());
-        let name = String::from_utf16_lossy(&entry.szModule[..end]);
-        if !name.is_empty() {
-            names.push(name);
+fn open_process_read(pid: u32) -> HANDLE {
+    unsafe {
+        let access = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_SET_INFORMATION;
+        let primary = OpenProcess(access, 0, pid);
+        if !primary.is_null() {
+            return primary;
         }
-        ok = unsafe { Module32NextW(snapshot, &mut entry) } != 0;
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid)
     }
-    unsafe { CloseHandle(snapshot) };
-    names.sort_by_key(|s| s.to_lowercase());
-    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    names
 }
 
-fn module_paths(pid: u32) -> Vec<String> {
+fn enum_module_paths(pid: u32) -> Vec<String> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    if handle.is_null() {
+        return Vec::new();
+    }
+    let mut needed = 0u32;
+    let first = unsafe { EnumProcessModulesEx(handle, std::ptr::null_mut(), 0, &mut needed, LIST_MODULES_ALL) } != 0;
+    if !first || needed == 0 {
+        unsafe { CloseHandle(handle) };
+        return Vec::new();
+    }
+    let count = (needed as usize + std::mem::size_of::<HMODULE>() - 1) / std::mem::size_of::<HMODULE>();
+    let mut modules: Vec<HMODULE> = vec![std::ptr::null_mut(); count];
+    let second = unsafe { EnumProcessModulesEx(handle, modules.as_mut_ptr(), (modules.len() * std::mem::size_of::<HMODULE>()) as u32, &mut needed, LIST_MODULES_ALL) } != 0;
+    if !second {
+        unsafe { CloseHandle(handle) };
+        return Vec::new();
+    }
+    modules.truncate((needed as usize / std::mem::size_of::<HMODULE>()).min(modules.len()));
     let mut paths = Vec::new();
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
-    if snapshot.is_null() || snapshot as isize == -1 {
-        return paths;
-    }
-    let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
-    let mut ok = unsafe { Module32FirstW(snapshot, &mut entry) } != 0;
-    while ok {
-        let end = entry.szExePath.iter().position(|v| *v == 0).unwrap_or(entry.szExePath.len());
-        let path = String::from_utf16_lossy(&entry.szExePath[..end]);
-        if !path.is_empty() {
-            paths.push(path);
+    for module in modules {
+        let mut buffer = vec![0u16; 32768];
+        let length = unsafe { GetModuleFileNameExW(handle, module, buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if length > 0 {
+            paths.push(String::from_utf16_lossy(&buffer[..length.min(buffer.len())]));
         }
-        ok = unsafe { Module32NextW(snapshot, &mut entry) } != 0;
     }
-    unsafe { CloseHandle(snapshot) };
+    unsafe { CloseHandle(handle) };
+    paths.sort_by_key(|path| path.to_lowercase());
+    paths.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     paths
 }
 
+fn module_names(pid: u32) -> Vec<String> {
+    enum_module_paths(pid)
+        .iter()
+        .filter_map(|path| Path::new(path).file_name().map(|name| name.to_string_lossy().to_string()))
+        .collect()
+}
+
+fn module_paths(pid: u32) -> Vec<String> {
+    enum_module_paths(pid)
+}
+
 fn native_static(pid: u32) -> (String, String) {
-    let Some(native) = native_sample(pid) else {
-        return ("Недоступно".to_string(), "Недоступен".to_string());
-    };
-    (native.affinity, native.priority)
+    match native_sample(pid) {
+        Some(native) => (native.affinity, native.priority),
+        None => ("Недоступно".to_string(), "Недоступен".to_string()),
+    }
 }
 
 fn native_sample(pid: u32) -> Option<NativeSample> {
-    let handle: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    static DEBUG_PRIVILEGE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    let _ = DEBUG_PRIVILEGE.get_or_init(crate::optimizer::enable_debug_privilege);
+    let handle: HANDLE = open_process_read(pid);
     if handle.is_null() {
         return None;
     }
@@ -424,21 +491,14 @@ fn native_sample(pid: u32) -> Option<NativeSample> {
     let affinity_ok = unsafe { GetProcessAffinityMask(handle, &mut process_mask, &mut system_mask) } != 0;
     let priority_value = unsafe { GetPriorityClass(handle) };
     unsafe { CloseHandle(handle) };
-    if !memory_ok {
-        return None;
-    }
-    let working_set_mb = memory.WorkingSetSize as f64 / 1_048_576.0;
-    let private_bytes_mb = memory.PrivateUsage as f64 / 1_048_576.0;
-    let affinity = if affinity_ok { affinity_string(process_mask) } else { "Недоступно".to_string() };
-    let priority = priority_name(priority_value);
     Some(NativeSample {
-        working_set_mb,
-        private_bytes_mb,
-        page_faults: memory.PageFaultCount as u64,
-        read_bytes: if io_ok { io.ReadTransferCount } else { 0 },
-        write_bytes: if io_ok { io.WriteTransferCount } else { 0 },
-        affinity,
-        priority,
+        working_set_mb: if memory_ok { memory.WorkingSetSize as f64 / 1_048_576.0 } else { 0.0 },
+        private_bytes_mb: if memory_ok { Some(memory.PrivateUsage as f64 / 1_048_576.0) } else { None },
+        page_faults: if memory_ok { Some(memory.PageFaultCount as u64) } else { None },
+        read_bytes: if io_ok { Some(io.ReadTransferCount) } else { None },
+        write_bytes: if io_ok { Some(io.WriteTransferCount) } else { None },
+        affinity: if affinity_ok { affinity_string(process_mask) } else { "Недоступно".to_string() },
+        priority: priority_name(priority_value),
     })
 }
 
@@ -458,6 +518,7 @@ fn priority_name(value: u32) -> String {
         0x00008000 => "Above Normal",
         0x00000080 => "High",
         0x00000100 => "Realtime",
+        0 => "Недоступен",
         _ => "Неизвестен",
     }.to_string()
 }
@@ -521,71 +582,63 @@ fn gpu_sample(nvml: Option<&Nvml>, wmi: Option<&WMIConnection>, pid: u32) -> Gpu
     GpuSample { utilization, vram_mb, process_vram_mb, clock_mhz, name }
 }
 
-fn consume_presentmon(
-    path: &Path,
-    offset: &mut u64,
-    pending: &mut String,
-    header: &mut Option<Vec<String>>,
-    frame_times: &mut VecDeque<f64>,
-) -> Vec<f64> {
-    let mut file = match File::open(path) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let length = match file.metadata() {
-        Ok(v) => v.len(),
-        Err(_) => return Vec::new(),
-    };
-    if length < *offset {
-        *offset = 0;
-        pending.clear();
-        *header = None;
+fn parse_presentmon_line(line: &str, header: &mut Option<Vec<String>>) -> Option<f64> {
+    let mut reader = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_reader(line.as_bytes());
+    let record = reader.records().next()?.ok()?;
+    let values: Vec<String> = record.iter().map(|value| value.trim().trim_matches('\u{feff}').to_string()).collect();
+    if values.iter().any(|value| value.eq_ignore_ascii_case("MsBetweenPresents")) {
+        *header = Some(values);
+        return None;
     }
-    if file.seek(SeekFrom::Start(*offset)).is_err() {
-        return Vec::new();
-    }
-    let mut chunk = String::new();
-    if file.read_to_string(&mut chunk).is_err() || chunk.is_empty() {
-        return Vec::new();
-    }
-    *offset = (*offset).saturating_add(chunk.len() as u64);
-    let mut input = std::mem::take(pending);
-    input.push_str(&chunk);
-    let mut new_frames = Vec::new();
-    let mut lines = input.split('\n').peekable();
-    while let Some(raw_line) = lines.next() {
-        let line = raw_line.trim_end_matches('\r').trim();
-        if lines.peek().is_none() {
-            if !line.is_empty() {
-                *pending = line.to_string();
-            }
-            break;
-        }
-        if line.is_empty() {
-            continue;
-        }
-        if header.is_none() {
-            *header = Some(line.split(',').map(|v| v.trim().trim_matches('"').to_string()).collect());
-            continue;
-        }
-        let headers = header.as_ref().unwrap();
-        let Some(index) = headers.iter().position(|v| v.eq_ignore_ascii_case("MsBetweenPresents")) else {
-            continue;
-        };
-        let values: Vec<&str> = line.split(',').collect();
-        if let Some(value) = values.get(index) {
-            if let Ok(ms) = value.trim().trim_matches('"').parse::<f64>() {
-                if ms.is_finite() && ms > 0.0 && ms < 10000.0 {
-                    frame_times.push_back(ms);
-                    new_frames.push(ms);
-                    while frame_times.len() > 1000 {
-                        frame_times.pop_front();
+    let headers = header.as_ref()?;
+    let index = headers.iter().position(|value| value.eq_ignore_ascii_case("MsBetweenPresents"))?;
+    let value = values.get(index)?.parse::<f64>().ok()?;
+    if value.is_finite() && value > 0.0 && value < 10000.0 { Some(value) } else { None }
+}
+
+fn filetime_value(value: FILETIME) -> u64 {
+    ((value.dwHighDateTime as u64) << 32) | value.dwLowDateTime as u64
+}
+
+fn sample_top_thread(pid: u32, previous: &mut HashMap<u32, u64>, elapsed: Duration) -> (Option<u32>, Option<f64>) {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot.is_null() || snapshot as isize == -1 { return (None, None); }
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    let elapsed_seconds = elapsed.as_secs_f64().max(0.001);
+    let mut active = HashSet::new();
+    let mut top_thread = None;
+    let mut top_percent = None;
+    let mut ok = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while ok {
+        if entry.th32OwnerProcessID == pid {
+            let thread_id = entry.th32ThreadID;
+            let handle = unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, thread_id) };
+            if !handle.is_null() {
+                let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+                let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+                let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+                let mut user: FILETIME = unsafe { std::mem::zeroed() };
+                if unsafe { GetThreadTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } != 0 {
+                    active.insert(thread_id);
+                    let total = filetime_value(kernel).saturating_add(filetime_value(user));
+                    if let Some(previous_total) = previous.insert(thread_id, total) {
+                        let delta = total.saturating_sub(previous_total) as f64;
+                        let percent = (delta / 10_000_000.0 / elapsed_seconds * 100.0).clamp(0.0, 100.0);
+                        if top_percent.map(|current| percent > current).unwrap_or(true) {
+                            top_thread = Some(thread_id);
+                            top_percent = Some(percent);
+                        }
                     }
                 }
+                unsafe { CloseHandle(handle) };
             }
         }
+        ok = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
     }
-    new_frames
+    unsafe { CloseHandle(snapshot) };
+    previous.retain(|thread_id, _| active.contains(thread_id));
+    (top_thread, top_percent)
 }
 
 fn frame_summary(frame_times: &VecDeque<f64>) -> (Option<f64>, Option<f64>, Option<f64>) {
@@ -615,29 +668,32 @@ fn median(values: &VecDeque<f64>) -> Option<f64> {
 
 fn build_analysis(info: &StaticInfo, aggregate: &Aggregate, stutters: &[StutterEvent]) -> String {
     let average_gpu = aggregate.average_gpu();
-    let high_single_core = aggregate.max_core_peak >= 90.0 && average_gpu.map(|v| v < 85.0).unwrap_or(true);
+    let high_single_core = aggregate.top_thread_cpu_peak.map(|value| value >= 90.0).unwrap_or(false)
+        && average_gpu.map(|value| value < 85.0).unwrap_or(true);
     let high_gpu = average_gpu.map(|v| v >= 90.0).unwrap_or(false);
-    let disk_related = stutters.iter().any(|s| s.disk_read_mb_s >= 8.0 || s.disk_write_mb_s >= 8.0 || s.page_faults_sec >= 300.0)
-        && (aggregate.read_peak >= 8.0 || aggregate.write_peak >= 8.0 || aggregate.page_faults_peak >= 300.0);
+    let disk_related = stutters.iter().any(|s| s.disk_read_mb_s.unwrap_or(0.0) >= 8.0 || s.disk_write_mb_s.unwrap_or(0.0) >= 8.0 || s.page_faults_sec.unwrap_or(0.0) >= 300.0)
+        && (aggregate.read_peak.unwrap_or(0.0) >= 8.0 || aggregate.write_peak.unwrap_or(0.0) >= 8.0 || aggregate.page_faults_peak.unwrap_or(0.0) >= 300.0);
     let ram_limit = info.architecture == "32-bit"
-        && ((info.large_address_aware == Some(false) && aggregate.private_peak >= 1500.0)
-            || (info.large_address_aware == Some(true) && aggregate.private_peak >= 3000.0));
-    let ram_pressure = aggregate.private_peak >= info.total_memory_mb * 0.85;
+        && aggregate.private_peak.map(|value| {
+            (info.large_address_aware == Some(false) && value >= 1500.0)
+                || (info.large_address_aware == Some(true) && value >= 3000.0)
+        }).unwrap_or(false);
+    let ram_pressure = aggregate.private_peak.map(|value| value >= info.total_memory_mb * 0.85).unwrap_or(false);
     let third_party = !info.detected_hooks.is_empty();
     let mut findings = Vec::new();
     if ram_limit {
-        findings.push(format!("Основной риск: приближение к адресному лимиту 32-битного witcher.exe. Пиковый Private Bytes: {:.0} МБ; лимит: {}.", aggregate.private_peak, info.address_space_limit));
+        findings.push(format!("Основной риск: приближение к адресному лимиту 32-битного witcher.exe. Пиковый Private Bytes: {:.0} МБ; лимит: {}.", aggregate.private_peak.unwrap_or(0.0), info.address_space_limit));
     } else if ram_pressure {
-        findings.push(format!("Основной риск: высокий объём Private Bytes относительно установленной RAM. Пик: {:.0} МБ из {:.0} МБ.", aggregate.private_peak, info.total_memory_mb));
+        findings.push(format!("Основной риск: высокий объём Private Bytes относительно установленной RAM. Пик: {:.0} МБ из {:.0} МБ.", aggregate.private_peak.unwrap_or(0.0), info.total_memory_mb));
     }
     if high_single_core {
-        findings.push(format!("Возможен упор в одно логическое ядро: максимальная загрузка ядра достигала {:.1}%, средняя загрузка GPU {:.1}%. Показатель ядра системный, а не привязанный к конкретному игровому потоку.", aggregate.max_core_peak, average_gpu.unwrap_or(0.0)));
+        findings.push(format!("Возможен упор в главный поток игры: максимальная загрузка одного потока witcher.exe достигала {:.1}% при средней загрузке GPU {:.1}%.", aggregate.top_thread_cpu_peak.unwrap_or(0.0), average_gpu.unwrap_or(0.0)));
     }
     if high_gpu {
         findings.push(format!("Возможен упор в GPU: средняя загрузка GPU по доступным замерам {:.1}%.", average_gpu.unwrap_or(0.0)));
     }
     if disk_related {
-        findings.push(format!("Есть признаки подгрузок/памяти во время просадок: пик чтения {:.1} МБ/с, записи {:.1} МБ/с, Page Faults/sec {:.0}. Эти счётчики показывают корреляцию, но сами по себе не доказывают задержку диска.", aggregate.read_peak, aggregate.write_peak, aggregate.page_faults_peak));
+        findings.push(format!("Есть признаки подгрузок/памяти во время просадок: пик чтения {:.1} МБ/с, записи {:.1} МБ/с, Page Faults/sec {:.0}. Эти счётчики показывают корреляцию, но сами по себе не доказывают задержку диска.", aggregate.read_peak.unwrap_or(0.0), aggregate.write_peak.unwrap_or(0.0), aggregate.page_faults_peak.unwrap_or(0.0)));
     }
     if third_party {
         findings.push(format!("Обнаружены потенциальные графические/модовые перехватчики: {}. Их наличие не доказывает, что они вызывают статтеры; для проверки сравните запись с отключёнными хуками.", info.detected_hooks.join("; ")));
@@ -646,7 +702,11 @@ fn build_analysis(info: &StaticInfo, aggregate: &Aggregate, stutters: &[StutterE
         findings.push("По собранным данным явное узкое место не выделено. Сравните моменты просадок в CSV с загрузкой ядер, GPU, RAM, диском и DLL. Отсутствие корреляции не исключает задержки внутри движка или драйвера.".to_string());
     }
     if stutters.is_empty() {
-        findings.push("За время записи не зарегистрированы кадры с интервалом выше 20 мс или более чем вдвое выше локальной медианы.".to_string());
+        if aggregate.frames == 0 {
+            findings.push("PresentMon не передал данные кадров. Отсутствие статтеров не подтверждено.".to_string());
+        } else {
+            findings.push("За время записи не зарегистрированы кадры с интервалом выше 20 мс или более чем вдвое выше локальной медианы.".to_string());
+        }
     } else {
         findings.push(format!("Зарегистрировано статтеров: {}.", stutters.len()));
     }
@@ -661,61 +721,48 @@ fn format_report(info: &StaticInfo, aggregate: &Aggregate, stutters: &[StutterEv
     report.push_str(&format!("Процесс: {} (PID {})\nПуть: {}\n", info.process_name, info.process_id, info.exe_path));
     report.push_str(&format!("Система: {}\nCPU: {}\nЛогических ядер: {}\nRAM: {:.0} МБ\n", info.operating_system, info.cpu_name, info.logical_cores, info.total_memory_mb));
     report.push_str(&format!("GPU: {}\n", gpu_name.unwrap_or("Не определена / NVML недоступен")));
-    report.push_str(&format!("Архитектура игры: {}\nLAA: {}\nАдресный лимит: {}\n", info.architecture, info.large_address_aware.map(|v| if v { "Включён" } else { "Выключен" }).unwrap_or("Не применимо/неизвестно"), info.address_space_limit));
+    report.push_str(&format!("Архитектура игры: {}\nLAA: {}\nАдресный лимит: {}\n", info.architecture, info.large_address_aware.map(|value| if value { "Включён" } else { "Выключен" }).unwrap_or("Не применимо/неизвестно"), info.address_space_limit));
     report.push_str(&format!("CPU Affinity: {}\nПриоритет: {}\n", info.affinity, info.priority));
     report.push_str(&format!("ETW/PresentMon: {}\n\n", note));
     report.push_str("СВОДКА ЗАМЕРОВ\n--------------\n");
-    report.push_str(&format!("Количество точек: {}\nСредняя общая загрузка CPU: {:.1}%\nПиковая загрузка логического ядра: {:.1}%\nСредняя загрузка процесса CPU: {:.1}%\n", aggregate.samples, aggregate.average_cpu(), aggregate.max_core_peak, if aggregate.samples == 0 { 0.0 } else { aggregate.process_cpu_sum / aggregate.samples as f64 }));
-    report.push_str(&format!("Средняя загрузка GPU: {}\nПик Working Set: {:.0} МБ\nПик Private Bytes: {:.0} МБ\nПик чтения: {:.2} МБ/с\nПик записи: {:.2} МБ/с\nПик Page Faults/sec: {:.0}\nЧисло статтеров: {}\n\n", average_optional(aggregate.average_gpu()), aggregate.working_set_peak, aggregate.private_peak, aggregate.read_peak, aggregate.write_peak, aggregate.page_faults_peak, stutters.len()));
+    report.push_str(&format!("Количество точек: {}\nСредняя общая загрузка CPU: {:.1}%\nПиковая загрузка логического ядра системы: {:.1}%\nСредняя загрузка процесса CPU: {:.1}%\n", aggregate.samples, aggregate.average_cpu(), aggregate.max_core_peak, if aggregate.samples == 0 { 0.0 } else { aggregate.process_cpu_sum / aggregate.samples as f64 }));
+    let private = aggregate.private_peak.map(|value| format!("{:.0} МБ", value)).unwrap_or_else(|| "н/д".to_string());
+    let read = aggregate.read_peak.map(|value| format!("{:.2} МБ/с", value)).unwrap_or_else(|| "н/д".to_string());
+    let write = aggregate.write_peak.map(|value| format!("{:.2} МБ/с", value)).unwrap_or_else(|| "н/д".to_string());
+    let faults = aggregate.page_faults_peak.map(|value| format!("{:.0}", value)).unwrap_or_else(|| "н/д".to_string());
+    let thread_peak = aggregate.top_thread_cpu_peak.map(|value| format!("{:.1}%", value)).unwrap_or_else(|| "н/д".to_string());
+    let thread_average = if aggregate.top_thread_cpu_samples == 0 { "н/д".to_string() } else { format!("{:.1}%", aggregate.top_thread_cpu_sum / aggregate.top_thread_cpu_samples as f64) };
+    report.push_str(&format!("Средняя загрузка GPU: {}\nПик Working Set: {:.0} МБ\nПик Private Bytes: {}\nПик чтения: {}\nПик записи: {}\nПик Page Faults/sec: {}\nПик загрузки отдельного потока игры: {}\nСредняя загрузка максимального потока по точкам: {}\nКадров получено от PresentMon: {}\nЧисло статтеров: {}\n\n", average_optional(aggregate.average_gpu()), aggregate.working_set_peak, private, read, write, faults, thread_peak, thread_average, aggregate.frames, stutters.len()));
     report.push_str("АНАЛИЗ\n------\n");
     report.push_str(analysis);
     report.push_str("\n\nЗАГРУЖЕННЫЕ DLL\n---------------\n");
     if info.dlls.is_empty() {
-        report.push_str("Список DLL недоступен. Возможно, нет прав на чтение модулей процесса.\n");
+        report.push_str("Список DLL недоступен. Проверьте права на чтение модулей процесса.\n");
     } else {
-        for dll in &info.dlls {
-            report.push_str(dll);
-            report.push('\n');
-        }
+        for dll in &info.dlls { report.push_str(dll); report.push('\n'); }
     }
     report.push_str("\nОБНАРУЖЕННЫЕ ХУКИ\n-----------------\n");
     if info.detected_hooks.is_empty() {
-        report.push_str("Подозрительные имена DLL не обнаружены.\n");
+        report.push_str("Подозрительные имена DLL не обнаружены или список модулей недоступен.\n");
     } else {
-        for hook in &info.detected_hooks {
-            report.push_str(hook);
-            report.push('\n');
-        }
+        for hook in &info.detected_hooks { report.push_str(hook); report.push('\n'); }
     }
-    report.push_str(&format!("\nDATA/OVERRIDE: {}\n----------------\n", info.override_path));
+    report.push_str(&format!("\nDATA/OVERRIDE И СИСТЕМНЫЕ ФАЙЛЫ: {}\n----------------\n", info.override_path));
     if info.override_files.is_empty() {
         report.push_str("Файлы не найдены или папка отсутствует.\n");
     } else {
-        for file in &info.override_files {
-            report.push_str(file);
-            report.push('\n');
-        }
+        for file in &info.override_files { report.push_str(file); report.push('\n'); }
     }
     report.push_str("\nХРОНОЛОГИЯ СТАТТЕРОВ\n-------------------\n");
     if stutters.is_empty() {
-        report.push_str("Статтеры не зарегистрированы.\n");
+        report.push_str(if aggregate.frames == 0 { "Нет данных PresentMon; отсутствие статтеров не подтверждено.\n" } else { "Статтеры не зарегистрированы.\n" });
     } else {
         for (index, event) in stutters.iter().enumerate() {
-            report.push_str(&format!(
-                "{}. {} | {:.1} FPS | {:.2} мс | CPU {:.1}% | ядро {:.1}% | GPU {} | RAM {:.0} МБ | диск чтение {:.2} МБ/с запись {:.2} МБ/с | PF/s {:.0}\nПричина/контекст: {}\n",
-                index + 1,
-                event.timestamp,
-                event.fps,
-                event.frametime_ms,
-                event.cpu_total_percent,
-                event.max_core_percent,
-                event.gpu_percent.map(|v| format!("{:.1}%", v)).unwrap_or_else(|| "н/д".to_string()),
-                event.working_set_mb,
-                event.disk_read_mb_s,
-                event.disk_write_mb_s,
-                event.page_faults_sec,
-                event.reason
-            ));
+            let read = event.disk_read_mb_s.map(|value| format!("{:.2}", value)).unwrap_or_else(|| "н/д".to_string());
+            let write = event.disk_write_mb_s.map(|value| format!("{:.2}", value)).unwrap_or_else(|| "н/д".to_string());
+            let faults = event.page_faults_sec.map(|value| format!("{:.0}", value)).unwrap_or_else(|| "н/д".to_string());
+            let thread = event.top_thread_cpu_percent.map(|value| format!("{:.1}%", value)).unwrap_or_else(|| "н/д".to_string());
+            report.push_str(&format!("{}. {} | {:.1} FPS | {:.2} мс | CPU {:.1}% | ядро системы {:.1}% | поток игры {} | GPU {} | RAM {:.0} МБ | диск чтение {} МБ/с запись {} МБ/с | PF/s {}\nПричина/контекст: {}\n", index + 1, event.timestamp, event.fps, event.frametime_ms, event.cpu_total_percent, event.max_core_percent, thread, event.gpu_percent.map(|value| format!("{:.1}%", value)).unwrap_or_else(|| "н/д".to_string()), event.working_set_mb, read, write, faults, event.reason));
         }
     }
     report
@@ -725,20 +772,21 @@ fn average_optional(value: Option<f64>) -> String {
     value.map(|v| format!("{:.1}%", v)).unwrap_or_else(|| "н/д".to_string())
 }
 
-pub fn run_session(app: AppHandle, pid: u32, stop: Arc<AtomicBool>, result: Arc<Mutex<Option<RecordingResult>>>) {
+pub fn run_session(
+    app: AppHandle,
+    pid: u32,
+    stop: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<RecordingResult>>>,
+    optimized: bool,
+) {
     let info = match inspect_process(pid) {
-        Ok(v) => v,
-        Err(error) => {
-            let _ = app.emit("recording_error", error);
-            return;
-        }
+        Ok(value) => value,
+        Err(error) => { let _ = app.emit("recording_error", error); return; }
     };
+    let privilege_note = crate::optimizer::enable_debug_privilege().err().map(|error| format!("SeDebugPrivilege: {}", error));
     let logs_dir = match logs_path() {
-        Ok(v) => v,
-        Err(error) => {
-            let _ = app.emit("recording_error", error);
-            return;
-        }
+        Ok(value) => value,
+        Err(error) => { let _ = app.emit("recording_error", error); return; }
     };
     if let Err(error) = fs::create_dir_all(&logs_dir) {
         let _ = app.emit("recording_error", error.to_string());
@@ -748,75 +796,96 @@ pub fn run_session(app: AppHandle, pid: u32, stop: Arc<AtomicBool>, result: Arc<
     let started = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let report_path = logs_dir.join(format!("report_{}.txt", stamp));
     let metrics_path = logs_dir.join(format!("metrics_{}.csv", stamp));
-    let presentmon_path = logs_dir.join(format!(".presentmon_{}_{}.csv", pid, stamp));
     let session_name = format!("WitcherProfiler_{}_{}", pid, stamp.replace('-', "_"));
-    let presentmon_exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("PresentMon.exe")));
+    let presentmon_exe = std::env::current_exe().ok().and_then(|path| path.parent().map(|dir| dir.join("PresentMon.exe")));
     let mut presentmon: Option<Child> = None;
-    let mut telemetry_note = String::new();
-    if let Some(exe) = presentmon_exe.filter(|p| p.exists()) {
+    let (pm_sender, pm_receiver) = mpsc::channel();
+    let mut pm_readers = Vec::new();
+    let mut pm_header: Option<Vec<String>> = None;
+    let mut pm_stderr = VecDeque::new();
+    let mut telemetry_note = privilege_note.map(|note| format!("ETW/PresentMon; {}", note)).unwrap_or_else(|| "Подготовка ETW/PresentMon".to_string());
+    if let Some(exe) = presentmon_exe.as_ref().filter(|path| path.exists()) {
         let child = Command::new(exe)
-            .arg("--process_id")
-            .arg(pid.to_string())
-            .arg("--output_file")
-            .arg(&presentmon_path)
+            .arg("--process_id").arg(pid.to_string())
+            .arg("--output_stdout")
             .arg("--v2_metrics")
             .arg("--date_time")
             .arg("--no_console_stats")
-            .arg("--session_name")
-            .arg(&session_name)
+            .arg("--session_name").arg(&session_name)
             .arg("--terminate_on_proc_exit")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .creation_flags(0x08000000)
             .spawn();
         match child {
-            Ok(child) => {
+            Ok(mut child) => {
+                if let Some(stdout) = child.stdout.take() {
+                    let sender = pm_sender.clone();
+                    pm_readers.push(thread::spawn(move || {
+                        for line in BufReader::new(stdout).lines() {
+                            match line {
+                                Ok(value) => { let _ = sender.send(PresentMonMessage::Output(value)); }
+                                Err(error) => { let _ = sender.send(PresentMonMessage::Error(format!("stdout: {}", error))); break; }
+                            }
+                        }
+                    }));
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    let sender = pm_sender.clone();
+                    pm_readers.push(thread::spawn(move || {
+                        for line in BufReader::new(stderr).lines() {
+                            match line {
+                                Ok(value) => { let _ = sender.send(PresentMonMessage::Error(value)); }
+                                Err(error) => { let _ = sender.send(PresentMonMessage::Error(format!("stderr: {}", error))); break; }
+                            }
+                        }
+                    }));
+                }
                 presentmon = Some(child);
-                telemetry_note = "ETW capture запущен через PresentMon.".to_string();
+                telemetry_note = "PresentMon запущен: ETW capture, CSV из stdout.".to_string();
             }
-            Err(error) => telemetry_note = format!("Не удалось запустить PresentMon: {}", error),
+            Err(error) => {
+                telemetry_note = format!("Не удалось запустить PresentMon.exe: {}; код ОС: {}", error, error.raw_os_error().map(|code| code.to_string()).unwrap_or_else(|| "н/д".to_string()));
+            }
         }
     } else {
-        telemetry_note = "PresentMon.exe не найден рядом с приложением; FPS/frametime недоступны.".to_string();
+        telemetry_note = format!("PresentMon.exe не найден рядом с профайлером: {}", presentmon_exe.map(|path| path.display().to_string()).unwrap_or_else(|| "путь приложения недоступен".to_string()));
     }
-    let mut csv = match File::create(&metrics_path) {
-        Ok(file) => Writer::from_writer(file),
-        Err(error) => {
-            let _ = app.emit("recording_error", error.to_string());
-            return;
-        }
+    let file = match File::create(&metrics_path) {
+        Ok(file) => file,
+        Err(error) => { let _ = app.emit("recording_error", error.to_string()); return; }
     };
-    let _ = csv.write_record([
-        "timestamp", "process_id", "fps", "average_fps", "low_1_fps", "frametime_ms",
-        "cpu_total_percent", "process_cpu_percent", "max_core_percent", "working_set_mb",
-        "private_bytes_mb", "gpu_percent", "gpu_vram_mb", "process_gpu_vram_mb",
-        "gpu_clock_mhz", "disk_read_mb_s", "disk_write_mb_s", "page_faults_sec",
-        "affinity", "priority", "stutter_count", "stutter", "telemetry_note"
-    ]);
+    let mut csv = WriterBuilder::new().has_headers(false).from_writer(file);
+    if let Err(error) = csv.write_record([
+        "timestamp", "processId", "fps", "averageFps", "low1Fps", "frametimeMs",
+        "cpuTotalPercent", "processCpuPercent", "maxCorePercent", "topThreadId",
+        "topThreadCpuPercent", "workingSetMb", "privateBytesMb", "gpuPercent",
+        "gpuVramMb", "processGpuVramMb", "gpuClockMhz", "diskReadMbS", "diskWriteMbS",
+        "pageFaultsSec", "affinity", "priority", "stutterCount", "stutter", "telemetryNote"
+    ]) {
+        let _ = app.emit("recording_error", error.to_string());
+        return;
+    }
     let nvml = Nvml::init().ok();
     let wmi = WMIConnection::new().ok();
     let mut system = System::new_all();
     let mut frames = VecDeque::new();
-    let mut frame_offset = 0u64;
-    let mut frame_pending = String::new();
-    let mut frame_header: Option<Vec<String>> = None;
     let mut aggregate = Aggregate::new();
     let mut stutters = Vec::new();
-    let mut previous_read = 0u64;
-    let mut previous_write = 0u64;
-    let mut previous_faults = 0u64;
+    let mut previous_read: Option<u64> = None;
+    let mut previous_write: Option<u64> = None;
+    let mut previous_faults: Option<u64> = None;
     let mut previous_io_time = Instant::now();
     let mut last_gpu_query = Instant::now() - Duration::from_secs(5);
     let mut gpu = GpuSample { utilization: None, vram_mb: None, process_vram_mb: None, clock_mhz: None, name: None };
     let mut last_stutter: Option<Instant> = None;
     let mut previous_frames = VecDeque::new();
-    let mut pm_exited = false;
-    let mut pm_missing_since = Instant::now();
+    let mut previous_thread_times = HashMap::new();
+    let mut previous_thread_time = Instant::now();
+    let mut last_thread_scheduling = Instant::now() - Duration::from_secs(2);
     loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
+        if stop.load(Ordering::Relaxed) { break; }
         let tick = Instant::now();
         system.refresh_cpu_all();
         system.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
@@ -825,82 +894,113 @@ pub fn run_session(app: AppHandle, pid: u32, stop: Arc<AtomicBool>, result: Arc<
             telemetry_note = "Процесс игры завершился во время записи.".to_string();
             break;
         }
-        let process_cpu = process.map(|p| p.cpu_usage() as f64).unwrap_or(0.0);
+        let process_cpu = process.map(|value| value.cpu_usage() as f64).unwrap_or(0.0);
+        let fallback_working_set = process.map(|value| value.memory() as f64 / 1_048_576.0).unwrap_or(0.0);
         let cpu_total = system.global_cpu_usage() as f64;
-        let max_core = system.cpus().iter().map(|c| c.cpu_usage() as f64).fold(0.0, f64::max);
+        let max_core = system.cpus().iter().map(|cpu| cpu.cpu_usage() as f64).fold(0.0, f64::max);
         let native = native_sample(pid);
-        let native = native.unwrap_or(NativeSample {
-            working_set_mb: process.map(|p| p.memory() as f64 / 1_048_576.0).unwrap_or(0.0),
-            private_bytes_mb: 0.0,
-            page_faults: previous_faults,
-            read_bytes: previous_read,
-            write_bytes: previous_write,
-            affinity: info.affinity.clone(),
-            priority: info.priority.clone(),
-        });
+        let working_set = native.as_ref().map(|value| if value.working_set_mb > 0.0 { value.working_set_mb } else { fallback_working_set }).unwrap_or(fallback_working_set);
         let elapsed_io = previous_io_time.elapsed().as_secs_f64().max(0.001);
-        let read_rate = native.read_bytes.saturating_sub(previous_read) as f64 / 1_048_576.0 / elapsed_io;
-        let write_rate = native.write_bytes.saturating_sub(previous_write) as f64 / 1_048_576.0 / elapsed_io;
-        let page_rate = native.page_faults.saturating_sub(previous_faults) as f64 / elapsed_io;
-        previous_read = native.read_bytes;
-        previous_write = native.write_bytes;
-        previous_faults = native.page_faults;
+        let read_total = native.as_ref().and_then(|value| value.read_bytes);
+        let write_total = native.as_ref().and_then(|value| value.write_bytes);
+        let faults_total = native.as_ref().and_then(|value| value.page_faults);
+        let read_rate = read_total.and_then(|total| {
+            let rate = previous_read.map(|previous| total.saturating_sub(previous) as f64 / 1_048_576.0 / elapsed_io);
+            previous_read = Some(total);
+            rate
+        });
+        let write_rate = write_total.and_then(|total| {
+            let rate = previous_write.map(|previous| total.saturating_sub(previous) as f64 / 1_048_576.0 / elapsed_io);
+            previous_write = Some(total);
+            rate
+        });
+        let page_rate = faults_total.and_then(|total| {
+            let rate = previous_faults.map(|previous| total.saturating_sub(previous) as f64 / elapsed_io);
+            previous_faults = Some(total);
+            rate
+        });
         previous_io_time = Instant::now();
+        let private_bytes = native.as_ref().and_then(|value| value.private_bytes_mb);
+        let (top_thread_id, top_thread_cpu) = sample_top_thread(pid, &mut previous_thread_times, previous_thread_time.elapsed());
+        previous_thread_time = Instant::now();
+        if optimized && last_thread_scheduling.elapsed() >= Duration::from_secs(1) {
+            if let Some(thread_id) = top_thread_id {
+                if let Err(error) = crate::optimizer::apply_thread_scheduling(pid, thread_id) {
+                    telemetry_note = format!("Оптимизация потоков: {}", error);
+                }
+            }
+            last_thread_scheduling = Instant::now();
+        }
         if last_gpu_query.elapsed() >= Duration::from_secs(1) {
             gpu = gpu_sample(nvml.as_ref(), wmi.as_ref(), pid);
             last_gpu_query = Instant::now();
         }
-        if let Some(path) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(&presentmon_path))) {
-            let new_frames = consume_presentmon(&path, &mut frame_offset, &mut frame_pending, &mut frame_header, &mut frames);
-            for frame in new_frames {
-                let baseline = median(&previous_frames).unwrap_or(10.0);
-                if frame > 20.0 || frame > baseline * 2.0 {
-                    let allowed = last_stutter.map(|t| t.elapsed() >= Duration::from_millis(700)).unwrap_or(true);
-                    if allowed {
-                        let time = Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-                        let fps = 1000.0 / frame;
-                        let mut reasons = Vec::new();
-                        if frame > 20.0 { reasons.push("frametime выше 20 мс".to_string()); }
-                        if frame > baseline * 2.0 { reasons.push(format!("скачок относительно медианы {:.2} мс", baseline)); }
-                        if max_core >= 90.0 { reasons.push("в момент события загружено логическое ядро".to_string()); }
-                        if gpu.utilization.map(|v| v >= 90.0).unwrap_or(false) { reasons.push("высокая загрузка GPU".to_string()); }
-                        if read_rate >= 8.0 || write_rate >= 8.0 { reasons.push("активность диска".to_string()); }
-                        if page_rate >= 300.0 { reasons.push("рост Page Faults/sec".to_string()); }
-                        if reasons.is_empty() { reasons.push("причина не определена по доступным счётчикам".to_string()); }
-                        stutters.push(StutterEvent {
-                            timestamp: time,
-                            fps,
-                            frametime_ms: frame,
-                            cpu_total_percent: cpu_total,
-                            max_core_percent: max_core,
-                            gpu_percent: gpu.utilization,
-                            working_set_mb: native.working_set_mb,
-                            disk_read_mb_s: read_rate,
-                            disk_write_mb_s: write_rate,
-                            page_faults_sec: page_rate,
-                            reason: reasons.join(", "),
-                        });
-                        last_stutter = Some(Instant::now());
+        let mut new_frames = Vec::new();
+        loop {
+            match pm_receiver.try_recv() {
+                Ok(PresentMonMessage::Output(line)) => {
+                    if let Some(frame) = parse_presentmon_line(&line, &mut pm_header) { new_frames.push(frame); }
+                }
+                Ok(PresentMonMessage::Error(line)) => {
+                    if !line.trim().is_empty() {
+                        pm_stderr.push_back(line);
+                        while pm_stderr.len() > 40 { pm_stderr.pop_front(); }
                     }
                 }
-                previous_frames.push_back(frame);
-                while previous_frames.len() > 120 {
-                    previous_frames.pop_front();
-                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
             }
         }
+        for frame in new_frames {
+            aggregate.frames += 1;
+            frames.push_back(frame);
+            while frames.len() > 1000 { frames.pop_front(); }
+            let baseline = median(&previous_frames).unwrap_or(10.0);
+            if frame > 20.0 || frame > baseline * 2.0 {
+                let allowed = last_stutter.map(|time| time.elapsed() >= Duration::from_millis(700)).unwrap_or(true);
+                if allowed {
+                    let time = Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+                    let fps = 1000.0 / frame;
+                    let mut reasons = Vec::new();
+                    if frame > 20.0 { reasons.push("frametime выше 20 мс".to_string()); }
+                    if frame > baseline * 2.0 { reasons.push(format!("скачок относительно медианы {:.2} мс", baseline)); }
+                    if max_core >= 90.0 { reasons.push("в момент события загружено логическое ядро системы".to_string()); }
+                    if top_thread_cpu.map(|value| value >= 90.0).unwrap_or(false) { reasons.push("перегружен поток игры".to_string()); }
+                    if gpu.utilization.map(|value| value >= 90.0).unwrap_or(false) { reasons.push("высокая загрузка GPU".to_string()); }
+                    if read_rate.map(|value| value >= 8.0).unwrap_or(false) || write_rate.map(|value| value >= 8.0).unwrap_or(false) { reasons.push("активность диска".to_string()); }
+                    if page_rate.map(|value| value >= 300.0).unwrap_or(false) { reasons.push("рост Page Faults/sec".to_string()); }
+                    if reasons.is_empty() { reasons.push("причина не определена по доступным счётчикам".to_string()); }
+                    stutters.push(StutterEvent {
+                        timestamp: time,
+                        fps,
+                        frametime_ms: frame,
+                        cpu_total_percent: cpu_total,
+                        max_core_percent: max_core,
+                        gpu_percent: gpu.utilization,
+                        working_set_mb: working_set,
+                        disk_read_mb_s: read_rate,
+                        disk_write_mb_s: write_rate,
+                        page_faults_sec: page_rate,
+                        top_thread_id,
+                        top_thread_cpu_percent: top_thread_cpu,
+                        reason: reasons.join(", "),
+                    });
+                    last_stutter = Some(Instant::now());
+                }
+            }
+            previous_frames.push_back(frame);
+            while previous_frames.len() > 120 { previous_frames.pop_front(); }
+        }
         if let Some(child) = presentmon.as_mut() {
-            if !pm_exited {
-                match child.try_wait() {
-                    Ok(Some(_)) => {
-                        pm_exited = true;
-                        telemetry_note = "PresentMon завершился. Проверьте права ETW: запустите приложение от администратора или добавьте пользователя в Performance Log Users.".to_string();
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        pm_exited = true;
-                        telemetry_note = format!("Не удалось проверить состояние PresentMon: {}", error);
-                    }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.code().map(|value| value.to_string()).unwrap_or_else(|| "процесс завершён сигналом".to_string());
+                    let stderr = if pm_stderr.is_empty() { "stderr пуст".to_string() } else { pm_stderr.iter().cloned().collect::<Vec<_>>().join(" | ") };
+                    telemetry_note = format!("PresentMon завершился; код возврата: {}; stderr: {}", code, stderr);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    telemetry_note = format!("Ошибка проверки PresentMon: {}; код ОС: {}; stderr: {}", error, error.raw_os_error().map(|value| value.to_string()).unwrap_or_else(|| "н/д".to_string()), pm_stderr.iter().cloned().collect::<Vec<_>>().join(" | "));
                 }
             }
         }
@@ -916,8 +1016,10 @@ pub fn run_session(app: AppHandle, pid: u32, stop: Arc<AtomicBool>, result: Arc<
             cpu_total_percent: cpu_total,
             process_cpu_percent: process_cpu,
             max_core_percent: max_core,
-            working_set_mb: native.working_set_mb,
-            private_bytes_mb: native.private_bytes_mb,
+            top_thread_id,
+            top_thread_cpu_percent: top_thread_cpu,
+            working_set_mb: working_set,
+            private_bytes_mb: private_bytes,
             gpu_percent: gpu.utilization,
             gpu_vram_mb: gpu.vram_mb,
             process_gpu_vram_mb: gpu.process_vram_mb,
@@ -925,40 +1027,48 @@ pub fn run_session(app: AppHandle, pid: u32, stop: Arc<AtomicBool>, result: Arc<
             disk_read_mb_s: read_rate,
             disk_write_mb_s: write_rate,
             page_faults_sec: page_rate,
-            affinity: native.affinity,
-            priority: native.priority,
+            affinity: native.as_ref().map(|value| value.affinity.clone()).unwrap_or_else(|| info.affinity.clone()),
+            priority: native.as_ref().map(|value| value.priority.clone()).unwrap_or_else(|| info.priority.clone()),
             stutter_count: stutters.len(),
-            stutter: last_stutter.map(|t| t.elapsed() < Duration::from_millis(700)).unwrap_or(false),
+            stutter: last_stutter.map(|time| time.elapsed() < Duration::from_millis(700)).unwrap_or(false),
             telemetry_note: telemetry_note.clone(),
         };
         aggregate.add(&live);
-        let _ = csv.serialize(&live);
+        if let Err(error) = csv.serialize(&live) { telemetry_note = format!("Ошибка записи CSV: {}", error); }
         let _ = app.emit("metrics", &live);
-        if !pm_exited && presentmon.is_none() && pm_missing_since.elapsed() > Duration::from_secs(2) {
-            pm_exited = true;
-        }
-        let delay = Duration::from_millis(100).saturating_sub(tick.elapsed());
-        thread::sleep(delay);
+        thread::sleep(Duration::from_millis(100).saturating_sub(tick.elapsed()));
     }
-    if let Some(mut child) = presentmon.take() {
-        let _ = Command::new(
-            std::env::current_exe().ok()
-                .and_then(|p| p.parent().map(|d| d.join("PresentMon.exe")))
-                .unwrap_or_else(|| PathBuf::from("PresentMon.exe"))
-        )
-        .arg("--session_name")
-        .arg(&session_name)
-        .arg("--terminate_existing_session")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x08000000)
-        .spawn();
-        thread::sleep(Duration::from_millis(350));
-        if child.try_wait().ok().flatten().is_none() {
-            let _ = child.kill();
-        }
+    if let (Some(mut child), Some(exe)) = (presentmon.take(), presentmon_exe.as_ref()) {
+        let _ = Command::new(exe)
+            .arg("--session_name").arg(&session_name)
+            .arg("--terminate_existing_session")
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn();
+        thread::sleep(Duration::from_millis(250));
+        if child.try_wait().ok().flatten().is_none() { let _ = child.kill(); }
         let _ = child.wait();
+    }
+    for reader in pm_readers { let _ = reader.join(); }
+    loop {
+        match pm_receiver.try_recv() {
+            Ok(PresentMonMessage::Error(line)) if !line.trim().is_empty() => {
+                pm_stderr.push_back(line);
+                while pm_stderr.len() > 40 { pm_stderr.pop_front(); }
+            }
+            Ok(PresentMonMessage::Output(line)) => {
+                if let Some(frame) = parse_presentmon_line(&line, &mut pm_header) {
+                    aggregate.frames += 1;
+                    frames.push_back(frame);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    if aggregate.frames == 0 && telemetry_note.contains("PresentMon запущен") {
+        let stderr = if pm_stderr.is_empty() { "stderr пуст".to_string() } else { pm_stderr.iter().cloned().collect::<Vec<_>>().join(" | ") };
+        telemetry_note = format!("PresentMon не передал ни одного кадра. stderr: {}", stderr);
     }
     let _ = csv.flush();
     drop(csv);
@@ -966,7 +1076,6 @@ pub fn run_session(app: AppHandle, pid: u32, stop: Arc<AtomicBool>, result: Arc<
     let analysis = build_analysis(&info, &aggregate, &stutters);
     let report = format_report(&info, &aggregate, &stutters, &analysis, &telemetry_note, gpu.name.as_deref(), &started, &ended);
     let _ = fs::write(&report_path, report);
-    let _ = fs::remove_file(&presentmon_path);
     let session_result = RecordingResult {
         report_path: report_path.display().to_string(),
         metrics_path: metrics_path.display().to_string(),
@@ -974,9 +1083,7 @@ pub fn run_session(app: AppHandle, pid: u32, stop: Arc<AtomicBool>, result: Arc<
         stutters: stutters.len(),
         samples: aggregate.samples,
     };
-    if let Ok(mut guard) = result.lock() {
-        *guard = Some(session_result.clone());
-    }
+    if let Ok(mut guard) = result.lock() { *guard = Some(session_result.clone()); }
     let _ = app.emit("recording_finished", &session_result);
 }
 

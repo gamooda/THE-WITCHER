@@ -48,9 +48,12 @@
         <div class="actions">
           <button class="button button-record" id="startButton" disabled>Начать запись лога</button>
           <button class="button button-stop" id="stopButton" disabled>Остановить</button>
+          <button class="button button-optimizer" id="optimizeButton" disabled>Оптимизировать (Экспериментально)</button>
+          <button class="button button-rollback" id="rollbackButton" disabled>Откатить настройки</button>
           <button class="button button-muted" id="logsButton">Открыть папку с логами</button>
         </div>
-        <div class="helper" id="captureNote">FPS и frametime считываются через ETW/PresentMon. Для доступа к ETW может потребоваться запуск от администратора.</div>
+        <div class="optimization-status" id="optimizationStatus">Оптимизация не активна. Перед изменениями создаются резервные копии конфигов и параметров процесса.</div>
+        <div class="helper" id="captureNote">FPS и frametime считываются через ETW/PresentMon. Witcher Profiler запускается с правами администратора.</div>
       </section>
 
       <section class="metrics-grid">
@@ -68,6 +71,11 @@
           <div class="metric-label">МАКС. ЯДРО CPU</div>
           <div class="metric-value"><span id="coreValue">—</span><small>%</small></div>
           <div class="metric-foot"><span>Вся система</span><strong id="cpuTotalValue">—</strong></div>
+        </article>
+        <article class="metric-card thread-card">
+          <div class="metric-label">МАКС. ПОТОК ИГРЫ</div>
+          <div class="metric-value"><span id="threadValue">—</span><small>%</small></div>
+          <div class="metric-foot"><span>Thread ID</span><strong id="threadIdValue">—</strong></div>
         </article>
         <article class="metric-card">
           <div class="metric-label">GPU</div>
