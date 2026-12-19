@@ -394,8 +394,9 @@ fn scan_override(root: &Path) -> Vec<String> {
 }
 
 fn is_windows_system_module(path: &str) -> bool {
-    let normalized = path.trim_start_matches(r"\?\").replace('/', "\\").to_ascii_lowercase();
-    normalized.starts_with(r"c:\windows\\")
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    normalized.starts_with("c:\\windows\\")
+        || normalized.starts_with("\\\\?\\c:\\windows\\")
 }
 
 fn detect_hooks(dlls: &[String]) -> Vec<String> {
@@ -1106,7 +1107,7 @@ fn format_report(
     }
     report.push_str(&format!("Хуки: {}\n", if info.detected_hooks.is_empty() { "нет".to_string() } else { info.detected_hooks.join("; ") }));
     let override_files: Vec<&String> = info.override_files.iter()
-        .filter(|path| !path.starts_with("System\\\\") && !path.starts_with("System/"))
+        .filter(|path| !path.starts_with("System\\") && !path.starts_with("System/"))
         .collect();
     report.push_str(&format!("Data/Override: {} файлов | путь: {}\n", override_files.len(), info.override_path));
     for path in override_files.iter().take(12) {
