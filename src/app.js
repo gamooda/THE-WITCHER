@@ -12,9 +12,10 @@ const state = {
   optimizationActive: false,
   optimizationBusy: false,
   optimizationMarker: null,
+  optimizationMarkerTime: null,
   beforeSummary: null,
   afterSummary: null,
-  afterAccumulator: null,
+  hover: null,
   lastReport: ""
 };
 
@@ -136,67 +137,16 @@ async function inspectTarget() {
   }
 }
 
-function makeAccumulator() {
-  return {
-    count: 0,
-    sums: {
-      fps: 0,
-      low1Fps: 0,
-      frametimeMs: 0,
-      topThreadCpuPercent: 0,
-      maxCorePercent: 0,
-      gpuPercent: 0,
-      diskMbS: 0
-    },
-    counts: {
-      fps: 0,
-      low1Fps: 0,
-      frametimeMs: 0,
-      topThreadCpuPercent: 0,
-      maxCorePercent: 0,
-      gpuPercent: 0,
-      diskMbS: 0
-    },
-    stutters: 0
-  };
-}
-
-function addMetric(accumulator, key, value) {
-  if (value === null || value === undefined || !Number.isFinite(Number(value))) return;
-  accumulator.sums[key] += Number(value);
-  accumulator.counts[key] += 1;
-}
-
-function addAfterSample(sample) {
-  const accumulator = state.afterAccumulator;
-  if (!accumulator) return;
-  accumulator.count += 1;
-  addMetric(accumulator, "fps", sample.fps);
-  addMetric(accumulator, "low1Fps", sample.low1Fps);
-  addMetric(accumulator, "frametimeMs", sample.frametimeMs);
-  addMetric(accumulator, "topThreadCpuPercent", sample.topThreadCpuPercent);
-  addMetric(accumulator, "maxCorePercent", sample.maxCorePercent);
-  addMetric(accumulator, "gpuPercent", sample.gpuPercent);
-  const disk = (sample.diskReadMbS || 0) + (sample.diskWriteMbS || 0);
-  addMetric(accumulator, "diskMbS", disk);
-  const baseline = state.beforeSummary?.stutters || 0;
-  accumulator.stutters = Math.max(0, (sample.stutterCount || 0) - baseline);
-}
-
-function accumulatorAverage(accumulator, key) {
-  const count = accumulator?.counts[key] || 0;
-  return count ? accumulator.sums[key] / count : null;
-}
-
-function summarizeSamples(samples) {
+function summarizeSamples(samples, stutterBase = 0) {
   const frames = samples.map(sample => sample.frametimeMs).filter(value => value !== null && value !== undefined && Number.isFinite(Number(value))).map(Number);
-  let low1Fps = null;
-  if (frames.length) {
+  let low1Fps = avg(samples, sample => sample.low1Fps);
+  if (low1Fps === null && frames.length) {
     frames.sort((a, b) => b - a);
     const count = Math.max(1, Math.ceil(frames.length * .01));
     const average = frames.slice(0, count).reduce((sum, value) => sum + value, 0) / count;
     if (average > 0) low1Fps = 1000 / average;
   }
+  const last = samples[samples.length - 1];
   return {
     fps: avg(samples, sample => sample.fps),
     low1Fps,
@@ -205,55 +155,75 @@ function summarizeSamples(samples) {
     maxCorePercent: avg(samples, sample => sample.maxCorePercent),
     gpuPercent: avg(samples, sample => sample.gpuPercent),
     diskMbS: avg(samples, sample => (sample.diskReadMbS || 0) + (sample.diskWriteMbS || 0)),
-    stutters: samples.length ? samples[samples.length - 1].stutterCount || 0 : 0
+    stutters: last ? Math.max(0, (last.stutterCount || 0) - stutterBase) : 0
   };
 }
 
-function receiveOptimizationMarker(index) {
+function deltaText(before, after, digits = 1, suffix = "") {
+  if (before === null || before === undefined || after === null || after === undefined) return "—";
+  const delta = Number(after) - Number(before);
+  const percent = Math.abs(Number(before)) > 0.000001 ? format(delta / Math.abs(Number(before)) * 100, 1) + "%" : "н/д";
+  return (delta > 0 ? "+" : "") + format(delta, digits) + suffix + " (" + percent + ")";
+}
+
+function receiveOptimizationMarker(payload) {
+  const index = typeof payload === "object" && payload !== null ? payload.sampleIndex : payload;
   state.optimizationMarker = Number(index);
+  state.optimizationMarkerTime = typeof payload === "object" && payload !== null ? payload.timestamp || null : null;
+  state.beforeSummary = null;
   finalizeOptimizationMarker();
+  renderCompare();
   drawCharts();
 }
 
 function finalizeOptimizationMarker() {
-  if (state.optimizationMarker === null || state.beforeSummary || state.sampleCount < state.optimizationMarker) return;
+  if (state.optimizationMarker === null || state.samples.length < state.optimizationMarker || state.beforeSummary) return;
   const split = Math.max(0, Math.min(state.samples.length, state.optimizationMarker));
   state.beforeSummary = summarizeSamples(state.samples.slice(0, split));
-  state.afterAccumulator = makeAccumulator();
-  for (const sample of state.samples.slice(split)) addAfterSample(sample);
-  renderCompare();
 }
 
 function renderCompare() {
   const body = el("compareBody");
-  if (state.optimizationMarker === null || !state.beforeSummary) {
-    el("compareState").textContent = "Сравнение появится после применения во время записи";
+  if (state.optimizationMarker === null) {
+    el("compareState").textContent = "Нажмите «Оптимизировать» во время активной записи, чтобы сравнить показатели до и после";
     el("compareMarker").textContent = "MARKER: —";
-    body.innerHTML = "<tr><td>FPS / 1% Low</td><td>—</td><td>—</td></tr><tr><td>Frametime</td><td>—</td><td>—</td></tr><tr><td>Main thread / Peak core</td><td>—</td><td>—</td></tr><tr><td>GPU / Disk</td><td>—</td><td>—</td></tr><tr><td>Статтеры</td><td>—</td><td>—</td></tr>";
+    body.innerHTML = "<tr><td>FPS / 1% Low</td><td>—</td><td>—</td><td>—</td></tr><tr><td>Frametime</td><td>—</td><td>—</td><td>—</td></tr><tr><td>Main thread / Peak core</td><td>—</td><td>—</td><td>—</td></tr><tr><td>GPU / Disk</td><td>—</td><td>—</td><td>—</td></tr><tr><td>Статтеры</td><td>—</td><td>—</td><td>—</td></tr>";
     return;
   }
+  const markerTime = state.optimizationMarkerTime || "";
+  el("compareMarker").textContent = "MARKER: " + state.optimizationMarker + (markerTime ? " · " + markerTime : "");
+  if (!state.beforeSummary) {
+    el("compareState").textContent = "Маркер установлен, ожидается синхронизация телеметрии.";
+    return;
+  }
+  const split = Math.max(0, Math.min(state.samples.length, state.optimizationMarker));
   const before = state.beforeSummary;
-  const acc = state.afterAccumulator || makeAccumulator();
-  const after = {
-    fps: accumulatorAverage(acc, "fps"),
-    low1Fps: accumulatorAverage(acc, "low1Fps"),
-    frametimeMs: accumulatorAverage(acc, "frametimeMs"),
-    topThreadCpuPercent: accumulatorAverage(acc, "topThreadCpuPercent"),
-    maxCorePercent: accumulatorAverage(acc, "maxCorePercent"),
-    gpuPercent: accumulatorAverage(acc, "gpuPercent"),
-    diskMbS: accumulatorAverage(acc, "diskMbS"),
-    stutters: acc.stutters
-  };
+  const afterSamples = state.samples.slice(split);
+  const after = summarizeSamples(afterSamples, before.stutters);
+  state.afterSummary = after;
   const cell = value => value === null || value === undefined ? "—" : format(value, 1);
-  body.innerHTML = [
-    ["FPS / 1% Low", cell(before.fps) + " / " + cell(before.low1Fps), cell(after.fps) + " / " + cell(after.low1Fps)],
-    ["Frametime avg", cell(before.frametimeMs) + " мс", cell(after.frametimeMs) + " мс"],
-    ["Main thread / Peak core", cell(before.topThreadCpuPercent) + "% / " + cell(before.maxCorePercent) + "%", cell(after.topThreadCpuPercent) + "% / " + cell(after.maxCorePercent) + "%"],
-    ["GPU / Disk R+W", cell(before.gpuPercent) + "% / " + cell(before.diskMbS) + " МБ/с", cell(after.gpuPercent) + "% / " + cell(after.diskMbS) + " МБ/с"],
-    ["Статтеры", String(before.stutters), String(after.stutters)]
-  ].map(row => "<tr><td>" + row[0] + "</td><td>" + row[1] + "</td><td>" + row[2] + "</td></tr>").join("");
-  el("compareState").textContent = "Средние показатели обновляются в реальном времени";
-  el("compareMarker").textContent = "MARKER: " + state.optimizationMarker;
+  const pair = (beforeValue, afterValue, label, suffix = "") => label + " " + deltaText(beforeValue, afterValue, 1, suffix);
+  const rows = [
+    ["FPS / 1% Low", cell(before.fps) + " / " + cell(before.low1Fps), cell(after.fps) + " / " + cell(after.low1Fps), pair(before.fps, after.fps, "FPS") + " · " + pair(before.low1Fps, after.low1Fps, "Low")],
+    ["Frametime avg", cell(before.frametimeMs) + " мс", cell(after.frametimeMs) + " мс", deltaText(before.frametimeMs, after.frametimeMs, 2, " мс")],
+    ["Main thread / Peak core", cell(before.topThreadCpuPercent) + "% / " + cell(before.maxCorePercent) + "%", cell(after.topThreadCpuPercent) + "% / " + cell(after.maxCorePercent) + "%", pair(before.topThreadCpuPercent, after.topThreadCpuPercent, "Thread", " п.п.") + " · " + pair(before.maxCorePercent, after.maxCorePercent, "Core", " п.п.")],
+    ["GPU / Disk R+W", cell(before.gpuPercent) + "% / " + cell(before.diskMbS) + " МБ/с", cell(after.gpuPercent) + "% / " + cell(after.diskMbS) + " МБ/с", pair(before.gpuPercent, after.gpuPercent, "GPU", " п.п.") + " · " + deltaText(before.diskMbS, after.diskMbS, 2, " МБ/с")],
+    ["Статтеры", String(before.stutters), afterSamples.length ? String(after.stutters) : "—", afterSamples.length ? deltaText(before.stutters, after.stutters, 0) : "—"]
+  ];
+  body.innerHTML = rows.map(row => "<tr><td>" + row[0] + "</td><td>" + row[1] + "</td><td>" + row[2] + "</td><td>" + row[3] + "</td></tr>").join("");
+  if (!afterSamples.length && !state.recording) {
+    el("compareState").textContent = "Маркер установлен после завершения записи. Данных ПОСЛЕ нет — для сравнения начните запись до оптимизации.";
+  } else if (!beforeSummaryHasData(before)) {
+    el("compareState").textContent = "Маркер установлен, но данных ДО недостаточно. Продолжайте запись для фазы ПОСЛЕ.";
+  } else if (!afterSamples.length) {
+    el("compareState").textContent = "Маркер установлен. Ожидание первых сэмплов ПОСЛЕ оптимизации.";
+  } else {
+    el("compareState").textContent = "ДО: " + split + " сэмплов · ПОСЛЕ: " + afterSamples.length + " · Δ рассчитана по текущим выборкам";
+  }
+}
+
+function beforeSummaryHasData(summary) {
+  return summary.fps !== null || summary.frametimeMs !== null;
 }
 
 function updateMetrics(m) {
@@ -279,11 +249,8 @@ function updateMetrics(m) {
   if (m.telemetryNote) el("captureNote").textContent = m.telemetryNote;
   state.stutters = m.stutterCount;
   state.samples.push(m);
-  if (state.optimizationMarker !== null && !state.beforeSummary) {
-    finalizeOptimizationMarker();
-  } else if (state.optimizationMarker !== null && state.sampleCount > state.optimizationMarker) {
-    addAfterSample(m);
-  }
+  state.sampleCount = state.samples.length;
+  if (state.optimizationMarker !== null && !state.beforeSummary) finalizeOptimizationMarker();
   renderCompare();
   renderLiveVerdict(m);
   drawCharts();
@@ -304,34 +271,74 @@ function renderLiveVerdict(m) {
   el("analysisText").textContent = verdict;
 }
 
-function drawLine(ctx, samples, key, maxValue, color, pad, innerW, innerH, dpr) {
-  ctx.beginPath();
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 1.65;
-  ctx.lineJoin = "round";
-  let started = false;
+function traceSmooth(ctx, points) {
+  if (!points.length) return;
+  ctx.moveTo(points[0].x, points[0].y);
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[Math.max(0, i - 1)];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p3 = points[Math.min(points.length - 1, i + 2)];
+    const cp1x = p1.x + (p2.x - p0.x) / 6;
+    const cp1y = p1.y + (p2.y - p0.y) / 6;
+    const cp2x = p2.x - (p3.x - p1.x) / 6;
+    const cp2y = p2.y - (p3.y - p1.y) / 6;
+    ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
+  }
+}
+
+function drawLine(ctx, samples, key, maxValue, color, pad, innerW, innerH) {
+  const segments = [];
+  let points = [];
+  let ema = null;
+  const alpha = 0.38;
   samples.forEach((sample, index) => {
     const raw = sample[key];
     if (raw === null || raw === undefined || !Number.isFinite(Number(raw))) {
-      started = false;
+      if (points.length) segments.push(points);
+      points = [];
+      ema = null;
       return;
     }
     const value = Number(raw);
+    ema = ema === null ? value : alpha * value + (1 - alpha) * ema;
     const x = pad + innerW * (index / Math.max(1, samples.length - 1));
-    const y = pad + innerH * (1 - Math.max(0, Math.min(value / maxValue, 1)));
-    if (!started) {
-      ctx.moveTo(x, y);
-      started = true;
-    } else {
-      ctx.lineTo(x, y);
-    }
+    const y = pad + innerH * (1 - Math.max(0, Math.min(ema / maxValue, 1)));
+    points.push({ x, y });
   });
-  ctx.stroke();
+  if (points.length) segments.push(points);
+  if (!segments.length) return;
+  const gradient = ctx.createLinearGradient(0, pad, 0, pad + innerH);
+  gradient.addColorStop(0, color + "35");
+  gradient.addColorStop(1, color + "00");
+  for (const segment of segments) {
+    if (!segment.length) continue;
+    if (segment.length > 1) {
+      ctx.beginPath();
+      traceSmooth(ctx, segment);
+      ctx.lineTo(segment[segment.length - 1].x, pad + innerH);
+      ctx.lineTo(segment[0].x, pad + innerH);
+      ctx.closePath();
+      ctx.fillStyle = gradient;
+      ctx.fill();
+    }
+    ctx.beginPath();
+    if (segment.length === 1) {
+      ctx.arc(segment[0].x, segment[0].y, 1.6, 0, Math.PI * 2);
+    } else {
+      traceSmooth(ctx, segment);
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.8;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.stroke();
+  }
 }
 
 function drawMarker(ctx, marker, count, pad, innerW, innerH) {
-  if (marker === null || marker === undefined || marker < 0 || marker >= count) return;
-  const x = pad + innerW * marker / Math.max(1, count - 1);
+  if (marker === null || marker === undefined || marker < 0 || !count) return;
+  const x = marker >= count ? pad + innerW : pad + innerW * marker / Math.max(1, count - 1);
   ctx.fillStyle = "rgba(91, 171, 126, .07)";
   ctx.fillRect(x, pad, pad + innerW - x, innerH);
   ctx.beginPath();
@@ -344,7 +351,42 @@ function drawMarker(ctx, marker, count, pad, innerW, innerH) {
   ctx.setLineDash([]);
   ctx.font = "8px Segoe UI";
   ctx.fillStyle = "#e7bd7f";
-  ctx.fillText("ОПТИМИЗАЦИЯ", Math.min(x + 4, pad + innerW - 74), pad + 10);
+  ctx.fillText("MARKER", Math.max(pad + 3, Math.min(x + 4, pad + innerW - 48)), pad + 10);
+}
+
+function drawTooltip(ctx, chartId, sample, index, width, height, pad, innerW, innerH) {
+  if (!sample) return;
+  const x = pad + innerW * index / Math.max(1, state.samples.length - 1);
+  ctx.beginPath();
+  ctx.strokeStyle = "rgba(225,235,247,.35)";
+  ctx.lineWidth = 1;
+  ctx.moveTo(x, pad);
+  ctx.lineTo(x, pad + innerH);
+  ctx.stroke();
+  const lines = chartId === "fpsChart"
+    ? [
+        "#" + (index + 1) + " · " + (sample.timestamp || ""),
+        "FPS " + format(sample.fps, 2) + " · Frametime " + format(sample.frametimeMs, 3) + " ms",
+        "AVG " + format(sample.averageFps, 2) + " · 1% Low " + format(sample.low1Fps, 2)
+      ]
+    : [
+        "#" + (index + 1) + " · " + (sample.timestamp || ""),
+        "Main thread " + format(sample.topThreadCpuPercent, 2) + "% · TID " + (sample.topThreadId ?? "—"),
+        "Peak core " + format(sample.maxCorePercent, 2) + "% · Total CPU " + format(sample.cpuTotalPercent, 2) + "%",
+        "GPU " + format(sample.gpuPercent, 2) + "% · Disk R/W " + format(sample.diskReadMbS, 2) + " / " + format(sample.diskWriteMbS, 2) + " MB/s"
+      ];
+  ctx.font = "8px Segoe UI";
+  const boxWidth = Math.min(width - 16, Math.max(176, ...lines.map(line => ctx.measureText(line).width + 16)));
+  const boxHeight = lines.length * 12 + 10;
+  const boxX = Math.max(4, Math.min(width - boxWidth - 4, x + 10));
+  const boxY = pad + 4;
+  ctx.fillStyle = "rgba(8,13,20,.94)";
+  ctx.strokeStyle = "rgba(139,160,184,.48)";
+  ctx.lineWidth = 1;
+  ctx.fillRect(boxX, boxY, boxWidth, boxHeight);
+  ctx.strokeRect(boxX, boxY, boxWidth, boxHeight);
+  ctx.fillStyle = "#dce6f2";
+  lines.forEach((line, lineIndex) => ctx.fillText(line, boxX + 8, boxY + 13 + lineIndex * 12));
 }
 
 function chartSampleSet() {
@@ -356,7 +398,7 @@ function chartSampleSet() {
   return { samples, step };
 }
 
-function drawOneChart(id, samples, step, keys, maxValues, colors) {
+function drawOneChart(id, samples, keys, maxValues, colors, totalCount) {
   const canvas = el(id);
   const ctx = canvas.getContext("2d");
   const dpr = window.devicePixelRatio || 1;
@@ -371,18 +413,28 @@ function drawOneChart(id, samples, step, keys, maxValues, colors) {
   const pad = 7;
   const innerW = width - pad * 2;
   const innerH = height - pad * 2;
-  ctx.strokeStyle = "rgba(130,148,169,.16)";
+  ctx.strokeStyle = "rgba(130,148,169,.14)";
   ctx.lineWidth = 1;
-  for (let i = 0; i <= 3; i++) {
-    const y = pad + innerH * i / 3;
+  for (let i = 0; i <= 4; i++) {
+    const y = pad + innerH * i / 4;
     ctx.beginPath();
     ctx.moveTo(pad, y);
     ctx.lineTo(width - pad, y);
     ctx.stroke();
   }
-  for (let i = 0; i < keys.length; i++) drawLine(ctx, samples, keys[i], maxValues[i], colors[i], pad, innerW, innerH, dpr);
-  const localMarker = state.optimizationMarker === null ? null : state.optimizationMarker / step;
-  drawMarker(ctx, localMarker, samples.length, pad, innerW, innerH);
+  for (let i = 0; i <= 6; i++) {
+    const x = pad + innerW * i / 6;
+    ctx.beginPath();
+    ctx.moveTo(x, pad);
+    ctx.lineTo(x, pad + innerH);
+    ctx.stroke();
+  }
+  drawMarker(ctx, state.optimizationMarker, totalCount, pad, innerW, innerH);
+  for (let i = 0; i < keys.length; i++) drawLine(ctx, samples, keys[i], maxValues[i], colors[i], pad, innerW, innerH);
+  if (state.hover?.chartId === id && state.samples.length) {
+    const index = Math.max(0, Math.min(state.samples.length - 1, state.hover.index));
+    drawTooltip(ctx, id, state.samples[index], index, width, height, pad, innerW, innerH);
+  }
 }
 
 function drawCharts() {
@@ -392,8 +444,8 @@ function drawCharts() {
   const maxFps = Math.max(60, ...fpsValues, 60);
   const frameValues = chart.samples.map(sample => sample.frametimeMs).filter(value => Number.isFinite(value));
   const maxFrame = Math.max(30, ...frameValues, 30);
-  drawOneChart("fpsChart", chart.samples, chart.step, ["fps", "frametimeMs"], [maxFps, maxFrame], ["#d3aa69", "#70a9d8"]);
-  drawOneChart("cpuChart", chart.samples, chart.step, ["topThreadCpuPercent", "maxCorePercent", "cpuTotalPercent"], [100, 100, 100], ["#70cba1", "#d67e76", "#ae9be8"]);
+  drawOneChart("fpsChart", chart.samples, ["fps", "frametimeMs"], [maxFps, maxFrame], ["#d3aa69", "#70a9d8"], state.samples.length);
+  drawOneChart("cpuChart", chart.samples, ["topThreadCpuPercent", "maxCorePercent", "cpuTotalPercent"], [100, 100, 100], ["#70cba1", "#d67e76", "#ae9be8"], state.samples.length);
   const minutes = state.sampleCount / 600;
   el("fpsChartRange").textContent = state.samples.length ? state.samples.length + " точек · " + format(minutes, 1) + " мин" : "Ожидание данных";
 }
@@ -418,7 +470,8 @@ async function optimizeSelected() {
   el("optimizeButton").disabled = true;
   el("optimizationStatus").textContent = "Применение настроек...";
   try {
-    const result = await invoke("optimize_process", { pid: state.selectedPid });
+    const sampleIndex = !state.recording && state.samples.length ? state.samples.length : null;
+    const result = await invoke("optimize_process", { pid: state.selectedPid, sampleIndex });
     state.optimizationActive = true;
     el("optimizationStatus").textContent = result.message + " · Ядра: " + result.allowedCores + " · " + result.enginefixStatus;
     el("optimizationStatus").classList.add("active");
@@ -454,8 +507,10 @@ async function startRecording() {
   state.sampleCount = 0;
   state.stutters = 0;
   state.optimizationMarker = null;
+  state.optimizationMarkerTime = null;
   state.beforeSummary = null;
-  state.afterAccumulator = null;
+  state.afterSummary = null;
+  state.hover = null;
   state.lastReport = "";
   el("copyReportButton").disabled = true;
   el("copyStatus").textContent = "";
@@ -561,4 +616,25 @@ refreshProcesses();
 setInterval(() => {
   if (!state.recording) refreshProcesses();
 }, 5000);
+
+for (const chartId of ["fpsChart", "cpuChart"]) {
+  const canvas = el(chartId);
+  canvas.addEventListener("pointermove", event => {
+    if (!state.samples.length) return;
+    const rect = canvas.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
+    state.hover = {
+      chartId,
+      index: Math.round(ratio * Math.max(0, state.samples.length - 1))
+    };
+    drawCharts();
+  });
+  canvas.addEventListener("pointerleave", () => {
+    if (state.hover?.chartId === chartId) {
+      state.hover = null;
+      drawCharts();
+    }
+  });
+}
+
 window.addEventListener("resize", drawCharts);

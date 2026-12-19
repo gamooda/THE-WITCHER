@@ -1,6 +1,8 @@
 mod optimizer;
 mod profiler;
 
+use chrono::Local;
+use serde::Serialize;
 use optimizer::{apply_optimization, backed_up_exe_path, optimization_state, rollback_optimization, OptimizationResult, OptimizationState};
 use profiler::{inspect_process, list_processes, logs_path, run_session, ProcessEntry, RecordingResult, StaticInfo};
 use std::process::Command;
@@ -13,6 +15,13 @@ use tauri::{Emitter, State};
 struct AppState {
     active: Mutex<Option<SessionControl>>,
     optimized_pid: Mutex<Option<u32>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OptimizationMarkerEvent {
+    sample_index: usize,
+    timestamp: String,
 }
 
 struct SessionControl {
@@ -94,19 +103,37 @@ fn stop_recording(state: State<'_, AppState>) -> Result<RecordingResult, String>
 }
 
 #[tauri::command]
-fn optimize_process(app: tauri::AppHandle, state: State<'_, AppState>, pid: u32) -> Result<OptimizationResult, String> {
+fn optimize_process(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    pid: u32,
+    sample_index: Option<usize>,
+) -> Result<OptimizationResult, String> {
     let info = inspect_process(pid)?;
+    let recording_marker = {
+        let active = state.active.lock().map_err(|e| e.to_string())?;
+        active.as_ref()
+            .filter(|session| session.pid == pid)
+            .map(|session| session.sample_index.load(Ordering::Acquire))
+    };
+    let marker_index = recording_marker.or(sample_index);
+    let marker_timestamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
     let result = apply_optimization(pid, &info.exe_path)?;
     *state.optimized_pid.lock().map_err(|e| e.to_string())? = Some(pid);
-    if let Some(session) = state.active.lock().map_err(|e| e.to_string())?.as_ref() {
-        if session.pid == pid {
-            let index = session.sample_index.load(Ordering::Relaxed);
-            let mut marker = session.optimization_marker.lock().map_err(|e| e.to_string())?;
-            if marker.is_none() {
-                *marker = Some(index);
-                let _ = app.emit("optimization_marker", index);
+    if let Some(index) = marker_index {
+        if let Some(session) = state.active.lock().map_err(|e| e.to_string())?.as_ref() {
+            if session.pid == pid {
+                let mut marker = session.optimization_marker.lock().map_err(|e| e.to_string())?;
+                if marker.is_none() {
+                    *marker = Some(index);
+                }
             }
         }
+        let event = OptimizationMarkerEvent {
+            sample_index: index,
+            timestamp: marker_timestamp,
+        };
+        let _ = app.emit("optimization_marker", event);
     }
     Ok(result)
 }

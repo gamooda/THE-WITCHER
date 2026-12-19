@@ -609,65 +609,71 @@ fn gpu_sample(nvml: Option<&Nvml>, wmi: Option<&WMIConnection>, pid: u32) -> Gpu
     GpuSample { utilization, vram_mb, process_vram_mb, clock_mhz, name }
 }
 
+fn normalize_presentmon_header(value: &str) -> String {
+    value.trim().trim_start_matches('\u{feff}').trim().to_lowercase()
+}
+
 fn parse_presentmon_line(
     line: &str,
     header: &mut Option<Vec<String>>,
     previous_time: &mut Option<f64>,
 ) -> Option<f64> {
+    let normalized_line = line.trim_start_matches('\u{feff}');
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
-        .from_reader(line.as_bytes());
+        .from_reader(normalized_line.as_bytes());
     let record = reader.records().next()?.ok()?;
     let values: Vec<String> = record.iter()
-        .map(|value| value.trim().trim_matches('\u{feff}').to_string())
+        .map(|value| value.trim().trim_start_matches('\u{feff}').to_string())
         .collect();
+    let normalized: Vec<String> = values.iter().map(|value| normalize_presentmon_header(value)).collect();
 
-    let is_header = values.iter().any(|value| {
+    let is_header = normalized.iter().any(|value| {
         matches!(
-            value.to_ascii_lowercase().as_str(),
+            value.as_str(),
             "timeinseconds"
                 | "timeinms"
                 | "cpustarttime"
                 | "cpustarttimeinms"
                 | "cpustarttimeinseconds"
                 | "msbetweenpresents"
+                | "msbetweendisplaychange"
+                | "msgpubusy"
+                | "mscpubusy"
                 | "frametime"
                 | "msbetweenappstart"
+                | "presentmode"
                 | "dropped"
                 | "syncinterval"
         )
     });
     if is_header {
-        *header = Some(values);
+        *header = Some(normalized);
         *previous_time = None;
         return None;
     }
 
     let headers = header.as_ref()?;
     let find_column = |names: &[&str]| {
-        headers.iter().position(|value| {
-            names.iter().any(|name| value.eq_ignore_ascii_case(name))
+        names.iter().find_map(|name| {
+            let normalized_name = name.to_lowercase();
+            headers.iter().position(|value| value == &normalized_name)
         })
     };
 
     let dropped_index = find_column(&["Dropped"]);
     if let Some(index) = dropped_index {
-        let dropped = values.get(index).map(|value| value.to_ascii_lowercase());
+        let dropped = values.get(index).map(|value| value.to_lowercase());
         if matches!(dropped.as_deref(), Some("1" | "true" | "yes" | "dropped")) {
             return None;
         }
     }
 
-    let sync_interval_index = find_column(&["SyncInterval"]);
-    let _sync_interval = sync_interval_index
-        .and_then(|index| values.get(index))
-        .and_then(|value| value.parse::<i32>().ok());
-
     let time_index = find_column(&[
         "TimeInSeconds",
-        "CPUStartTime",
         "TimeInMs",
+        "CPUStartTime",
         "CPUStartTimeInMs",
         "CPUStartTimeInSeconds",
     ]);
@@ -676,18 +682,25 @@ fn parse_presentmon_line(
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite());
 
-    let frame_index = find_column(&[
-        "MsBetweenPresents",
-        "FrameTime",
-        "MsBetweenAppStart",
-    ]);
-    if let Some(index) = frame_index {
-        if let Some(frame) = values.get(index).and_then(|value| value.parse::<f64>().ok()) {
-            if frame.is_finite() && frame > 0.0 && frame < 10000.0 {
-                if let Some(time) = current_time {
-                    *previous_time = Some(time);
+    let present_mode = find_column(&["PresentMode"])
+        .and_then(|index| values.get(index))
+        .map(|value| value.to_lowercase())
+        .unwrap_or_default();
+    let frame_columns: &[&str] = if present_mode.contains("gdi") {
+        &["MsBetweenDisplayChange", "MsBetweenPresents", "FrameTime", "MsBetweenAppStart"]
+    } else {
+        &["MsBetweenPresents", "MsBetweenDisplayChange", "FrameTime", "MsBetweenAppStart"]
+    };
+
+    for name in frame_columns {
+        if let Some(index) = find_column(&[*name]) {
+            if let Some(frame) = values.get(index).and_then(|value| value.parse::<f64>().ok()) {
+                if frame.is_finite() && frame > 0.0 && frame < 10000.0 {
+                    if let Some(time) = current_time {
+                        *previous_time = Some(time);
+                    }
+                    return Some(frame);
                 }
-                return Some(frame);
             }
         }
     }
@@ -695,9 +708,7 @@ fn parse_presentmon_line(
     let time = current_time?;
     let index = time_index?;
     let name = &headers[index];
-    let scale = if name.eq_ignore_ascii_case("TimeInSeconds")
-        || name.eq_ignore_ascii_case("CPUStartTimeInSeconds")
-    {
+    let scale = if name == "timeinseconds" || name == "cpustarttimeinseconds" {
         1000.0
     } else {
         1.0
@@ -1053,24 +1064,43 @@ where
 }
 
 fn phase_low_fps(samples: &[LiveMetrics]) -> Option<f64> {
-    let mut frames = metric_values(samples, |sample| sample.frametime_ms);
-    if frames.is_empty() {
-        return None;
-    }
-    frames.sort_by(|a, b| b.total_cmp(a));
-    let count = ((frames.len() as f64 * 0.01).ceil() as usize).max(1);
-    let average = frames.iter().take(count).sum::<f64>() / count as f64;
-    if average > 0.0 { Some(1000.0 / average) } else { None }
+    average_metric(samples, |sample| sample.low_1_fps)
 }
 
 fn phase_stutter_count(stutters: &[StutterEvent], start: usize, end: usize) -> usize {
     stutters.iter().filter(|event| event.sample_index >= start && event.sample_index < end).count()
 }
 
+fn comparison_delta(before: Option<f64>, after: Option<f64>, suffix: &str) -> String {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            let delta = after - before;
+            let percent = if before.abs() > f64::EPSILON {
+                format!("{:+.1}%", delta / before.abs() * 100.0)
+            } else {
+                "процент н/д".to_string()
+            };
+            format!("{:+.2}{} ({})", delta, suffix, percent)
+        }
+        _ => "н/д".to_string(),
+    }
+}
+
 fn comparison_line(label: &str, before: Option<f64>, after: Option<f64>, suffix: &str) -> String {
     let before_text = before.map(|value| format!("{:.2}{}", value, suffix)).unwrap_or_else(|| "н/д".to_string());
     let after_text = after.map(|value| format!("{:.2}{}", value, suffix)).unwrap_or_else(|| "н/д".to_string());
-    format!("{:<24} | {:>12} | {:>12}\n", label, before_text, after_text)
+    let delta = comparison_delta(before, after, suffix);
+    format!("{:<20} | {:>10} | {:>10} | {:>24}\n", label, before_text, after_text, delta)
+}
+
+fn comparison_count_line(label: &str, before: usize, after: usize) -> String {
+    let delta = after as i64 - before as i64;
+    let percent = if before > 0 {
+        format!("{:+.1}%", delta as f64 / before as f64 * 100.0)
+    } else {
+        "процент н/д".to_string()
+    };
+    format!("{:<20} | {:>10} | {:>10} | {:>24}\n", label, before, after, format!("{:+} ({})", delta, percent))
 }
 
 fn format_report(
@@ -1083,6 +1113,7 @@ fn format_report(
     note: &str,
     pm_diagnostics: &str,
     gpu_name: Option<&str>,
+    optimization_was_active: bool,
     started: &str,
     ended: &str,
 ) -> String {
@@ -1127,8 +1158,9 @@ fn format_report(
         let split = marker.min(samples.len());
         let before = &samples[..split];
         let after = &samples[split..];
-        report.push_str(&format!("{:<24} | {:>12} | {:>12}\n", "Метрика", "ДО", "ПОСЛЕ"));
-        report.push_str("-------------------------+--------------+--------------\n");
+        report.push_str(&format!("{:<20} | {:>10} | {:>10} | {:>24}\n", "Метрика", "ДО", "ПОСЛЕ", "ИЗМЕНЕНИЕ"));
+        report.push_str("---------------------+------------+------------+--------------------------\n");
+        report.push_str(&format!("Маркер сэмпла: {}\n", marker));
         report.push_str(&comparison_line("Средний FPS", average_metric(before, |s| s.fps), average_metric(after, |s| s.fps), ""));
         report.push_str(&comparison_line("1% Low FPS", phase_low_fps(before), phase_low_fps(after), ""));
         report.push_str(&comparison_line("Frametime avg", average_metric(before, |s| s.frametime_ms), average_metric(after, |s| s.frametime_ms), " ms"));
@@ -1138,9 +1170,11 @@ fn format_report(
         let disk_before = average_metric(before, |s| Some(s.disk_read_mb_s.unwrap_or(0.0) + s.disk_write_mb_s.unwrap_or(0.0)));
         let disk_after = average_metric(after, |s| Some(s.disk_read_mb_s.unwrap_or(0.0) + s.disk_write_mb_s.unwrap_or(0.0)));
         report.push_str(&comparison_line("Disk R+W avg", disk_before, disk_after, " MB/s"));
-        report.push_str(&format!("{:<24} | {:>12} | {:>12}\n", "Stutters", phase_stutter_count(stutters, 0, split), phase_stutter_count(stutters, split, samples.len())));
+        report.push_str(&comparison_count_line("Stutters", phase_stutter_count(stutters, 0, split), phase_stutter_count(stutters, split, samples.len())));
+    } else if optimization_was_active {
+        report.push_str("Оптимизация была активна до начала записи; фаза ДО отсутствует. Для сравнения начните запись до применения оптимизации.\n");
     } else {
-        report.push_str("Оптимизация во время записи не применялась; сравнительная выборка отсутствует.\n");
+        report.push_str("Нажмите «Оптимизировать» во время активной записи, чтобы сравнить показатели до и после.\n");
     }
     report.push('\n');
 
@@ -1620,6 +1654,7 @@ pub fn run_session(
         &telemetry_note,
         &pm_diagnostics,
         gpu.name.as_deref(),
+        optimized,
         &started,
         &ended,
     );
@@ -1645,5 +1680,63 @@ impl CommandCreationFlags for Command {
     fn creation_flags(&mut self, flags: u32) -> &mut Self {
         use std::os::windows::process::CommandExt;
         CommandExt::creation_flags(self, flags)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::parse_presentmon_line;
+
+    #[test]
+    fn parses_presentmon_261_bom_and_pascal_case_columns() {
+        let mut header = None;
+        let mut previous_time = None;
+        let parsed = parse_presentmon_line(
+            "\u{feff}Application,ProcessID,PresentMode,MsBetweenPresents,MsBetweenDisplayChange,MsGPUBusy,MsCPUBusy,TimeInMs",
+            &mut header,
+            &mut previous_time,
+        );
+        assert!(parsed.is_none());
+        let frame = parse_presentmon_line(
+            "witcher.exe,123,Hardware: Independent Flip,16.67,16.70,2.1,4.0,1000.0",
+            &mut header,
+            &mut previous_time,
+        );
+        assert!((frame.unwrap() - 16.67).abs() < 0.001);
+    }
+
+    #[test]
+    fn uses_display_interval_for_gdi_present_mode() {
+        let mut header = None;
+        let mut previous_time = None;
+        parse_presentmon_line(
+            "\u{feff}Application,ProcessID,PresentMode,MsBetweenPresents,MsBetweenDisplayChange,MsGPUBusy,MsCPUBusy,TimeInMs",
+            &mut header,
+            &mut previous_time,
+        );
+        let frame = parse_presentmon_line(
+            "witcher.exe,123,GDI,26.85,16.67,2.1,4.0,1000.0",
+            &mut header,
+            &mut previous_time,
+        );
+        assert!((frame.unwrap() - 16.67).abs() < 0.001);
+    }
+
+    #[test]
+    fn parses_camel_case_header_names() {
+        let mut header = None;
+        let mut previous_time = None;
+        parse_presentmon_line(
+            "Application,ProcessID,PresentMode,msBetweenPresents,TimeInMs",
+            &mut header,
+            &mut previous_time,
+        );
+        let frame = parse_presentmon_line(
+            "witcher.exe,123,Hardware: Independent Flip,8.33,1000.0",
+            &mut header,
+            &mut previous_time,
+        );
+        assert!((frame.unwrap() - 8.33).abs() < 0.001);
     }
 }
