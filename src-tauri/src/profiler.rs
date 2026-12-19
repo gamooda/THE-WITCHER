@@ -1394,7 +1394,9 @@ pub fn run_session(
         let private_bytes = native.as_ref().and_then(|value| value.private_bytes_mb);
         let (top_thread_id, top_thread_cpu) = sample_top_thread(pid, &mut previous_thread_times, previous_thread_time.elapsed());
         previous_thread_time = Instant::now();
-        if optimized && last_thread_scheduling.elapsed() >= Duration::from_secs(1) {
+        let optimization_applied = optimized
+            || optimization_marker.lock().map(|marker| marker.is_some()).unwrap_or(false);
+        if optimization_applied && last_thread_scheduling.elapsed() >= Duration::from_secs(1) {
             if let Some(thread_id) = top_thread_id {
                 if let Err(error) = crate::optimizer::apply_thread_scheduling(pid, thread_id) {
                     telemetry_note = format!("Оптимизация потоков: {}", error);
