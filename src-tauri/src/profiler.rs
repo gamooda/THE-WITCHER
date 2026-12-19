@@ -281,6 +281,7 @@ pub fn logs_path() -> Result<PathBuf, String> {
 }
 
 pub fn inspect_process(pid: u32) -> Result<StaticInfo, String> {
+    let _ = crate::optimizer::enable_debug_privilege();
     let mut system = System::new_all();
     system.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
     let process = system.process(Pid::from_u32(pid)).ok_or_else(|| "Процесс больше не запущен".to_string())?;
@@ -850,7 +851,7 @@ pub fn run_session(
             }
         }
     } else {
-        telemetry_note = format!("PresentMon.exe не найден рядом с профайлером: {}", presentmon_exe.map(|path| path.display().to_string()).unwrap_or_else(|| "путь приложения недоступен".to_string()));
+        telemetry_note = format!("PresentMon.exe не найден рядом с профайлером: {}", presentmon_exe.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| "путь приложения недоступен".to_string()));
     }
     let file = match File::create(&metrics_path) {
         Ok(file) => file,
@@ -883,6 +884,7 @@ pub fn run_session(
     let mut previous_frames = VecDeque::new();
     let mut previous_thread_times = HashMap::new();
     let mut previous_thread_time = Instant::now();
+    let mut presentmon_exited = false;
     let mut last_thread_scheduling = Instant::now() - Duration::from_secs(2);
     loop {
         if stop.load(Ordering::Relaxed) { break; }
@@ -991,16 +993,20 @@ pub fn run_session(
             previous_frames.push_back(frame);
             while previous_frames.len() > 120 { previous_frames.pop_front(); }
         }
-        if let Some(child) = presentmon.as_mut() {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let code = status.code().map(|value| value.to_string()).unwrap_or_else(|| "процесс завершён сигналом".to_string());
-                    let stderr = if pm_stderr.is_empty() { "stderr пуст".to_string() } else { pm_stderr.iter().cloned().collect::<Vec<_>>().join(" | ") };
-                    telemetry_note = format!("PresentMon завершился; код возврата: {}; stderr: {}", code, stderr);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    telemetry_note = format!("Ошибка проверки PresentMon: {}; код ОС: {}; stderr: {}", error, error.raw_os_error().map(|value| value.to_string()).unwrap_or_else(|| "н/д".to_string()), pm_stderr.iter().cloned().collect::<Vec<_>>().join(" | "));
+        if !presentmon_exited {
+            if let Some(child) = presentmon.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        presentmon_exited = true;
+                        let code = status.code().map(|value| value.to_string()).unwrap_or_else(|| "процесс завершён сигналом".to_string());
+                        let stderr = if pm_stderr.is_empty() { "stderr пуст".to_string() } else { pm_stderr.iter().cloned().collect::<Vec<_>>().join(" | ") };
+                        telemetry_note = format!("PresentMon завершился; код возврата: {}; stderr: {}", code, stderr);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        presentmon_exited = true;
+                        telemetry_note = format!("Ошибка проверки PresentMon: {}; код ОС: {}; stderr: {}", error, error.raw_os_error().map(|value| value.to_string()).unwrap_or_else(|| "н/д".to_string()), pm_stderr.iter().cloned().collect::<Vec<_>>().join(" | "));
+                    }
                 }
             }
         }

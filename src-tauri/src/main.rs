@@ -1,7 +1,7 @@
 mod optimizer;
 mod profiler;
 
-use optimizer::{apply_optimization, optimization_state, rollback_optimization, OptimizationResult, OptimizationState};
+use optimizer::{apply_optimization, backed_up_exe_path, optimization_state, rollback_optimization, OptimizationResult, OptimizationState};
 use profiler::{inspect_process, list_processes, logs_path, run_session, ProcessEntry, RecordingResult, StaticInfo};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,8 +93,10 @@ fn optimize_process(state: State<'_, AppState>, pid: u32) -> Result<Optimization
 
 #[tauri::command]
 fn rollback_process_optimization(state: State<'_, AppState>, pid: u32) -> Result<String, String> {
-    let info = inspect_process(pid)?;
-    let result = rollback_optimization(pid, &info.exe_path)?;
+    let exe_path = inspect_process(pid)
+        .map(|info| info.exe_path)
+        .or_else(|_| backed_up_exe_path(pid))?;
+    let result = rollback_optimization(pid, &exe_path)?;
     let mut active = state.optimized_pid.lock().map_err(|e| e.to_string())?;
     if *active == Some(pid) {
         *active = None;

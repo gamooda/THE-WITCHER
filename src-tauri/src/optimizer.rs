@@ -39,7 +39,8 @@ struct SavedBackup {
     process_affinity_mask: u64,
     priority_class: u32,
     threads: Vec<ThreadBackup>,
-    config_backup: Option<FileBackup>,
+    config_backups: Vec<FileBackup>,
+    generated_files: Vec<String>,
     backup_created: String,
 }
 
@@ -246,7 +247,7 @@ fn read_thread_backup(thread_id: u32) -> Option<ThreadBackup> {
         let priority = GetThreadPriority(handle);
         let ideal = SetThreadIdealProcessor(handle, usize::BITS as u32);
         CloseHandle(handle);
-        if priority == i32::MIN {
+        if priority == i32::MAX {
             return None;
         }
         Some(ThreadBackup {
@@ -386,23 +387,32 @@ pub fn apply_optimization(pid: u32, exe_path: &str) -> Result<OptimizationResult
         .join(Local::now().format("%Y%m%d_%H%M%S").to_string());
     fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
     let ini_path = system_dir.join("witcher_enginefix.ini");
-    let config_backup = if ini_path.exists() {
-        let backup_file = backup_dir.join("witcher_enginefix.ini");
-        fs::copy(&ini_path, &backup_file).map_err(|e| e.to_string())?;
-        Some(FileBackup {
-            original_path: ini_path.display().to_string(),
-            backup_path: backup_file.display().to_string(),
-        })
-    } else {
-        None
-    };
+    let profile_file = profile_path()?;
+    let game_config_file = root.join("witcher_opt.cfg");
+    let tracked_files = [ini_path.clone(), profile_file.clone(), game_config_file.clone()];
+    let mut config_backups = Vec::new();
+    let mut generated_files = Vec::new();
+    for (index, original_path) in tracked_files.iter().enumerate() {
+        if original_path.exists() {
+            let name = original_path.file_name().and_then(|value| value.to_str()).unwrap_or("config");
+            let backup_file = backup_dir.join(format!("{}_{}", index, name));
+            fs::copy(original_path, &backup_file).map_err(|e| e.to_string())?;
+            config_backups.push(FileBackup {
+                original_path: original_path.display().to_string(),
+                backup_path: backup_file.display().to_string(),
+            });
+        } else {
+            generated_files.push(original_path.display().to_string());
+        }
+    }
     let mut backup = SavedBackup {
         process_id: pid,
         exe_path: exe.display().to_string(),
         process_affinity_mask: process_mask as u64,
         priority_class: original_priority,
         threads: Vec::new(),
-        config_backup,
+        config_backups,
+        generated_files,
         backup_created: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
     };
     insert_thread_backups(pid, &mut backup);
@@ -434,7 +444,13 @@ pub fn apply_optimization(pid: u32, exe_path: &str) -> Result<OptimizationResult
         "witcher_enginefix.ini не найден; конфиг игры не изменён".to_string()
     };
     let cores = mask_cores(target_mask);
-    let profile = write_profile_files(pid, &exe, &root, target_mask, &cores, ini_path.exists())?;
+    let profile = match write_profile_files(pid, &exe, &root, target_mask, &cores, ini_path.exists()) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = rollback_optimization(pid, exe_path);
+            return Err(format!("Не удалось сохранить профиль оптимизации: {}", error));
+        }
+    };
     Ok(OptimizationResult {
         message: "Оптимизация применена. Приоритет HIGH, CPU 0 исключён из affinity. Настройка потоков будет обновляться во время записи метрик.".to_string(),
         allowed_cores: cores.iter().map(u32::to_string).collect::<Vec<_>>().join(", "),
@@ -508,7 +524,7 @@ pub fn optimization_state(pid: u32, exe_path: &str, active: bool) -> Optimizatio
         fs::read_to_string(&profile)
             .ok()
             .and_then(|value| serde_json::from_str::<OptimizationProfile>(&value).ok())
-            .map(|value| value.process_id == pid && value.target_exe_path.eq_ignore_ascii_case(exe_path))
+            .map(|value| value.target_exe_path.eq_ignore_ascii_case(exe_path))
             .unwrap_or(false)
     } else {
         false
@@ -567,24 +583,14 @@ pub fn rollback_optimization(pid: u32, exe_path: &str) -> Result<String, String>
             }
         }
     }
-    if let Some(config) = &backup.config_backup {
+    for config in &backup.config_backups {
         fs::copy(&config.backup_path, &config.original_path).map_err(|e| e.to_string())?;
     }
-    let profile = profile_path()?;
-    if profile.exists() {
-        if let Ok(data) = fs::read_to_string(&profile) {
-            let matches = serde_json::from_str::<OptimizationProfile>(&data)
-                .map(|value| value.target_exe_path.eq_ignore_ascii_case(exe_path))
-                .unwrap_or(false);
-            if matches {
-                let _ = fs::remove_file(profile);
-            }
+    for generated in &backup.generated_files {
+        let generated_path = PathBuf::from(generated);
+        if generated_path.exists() {
+            fs::remove_file(generated_path).map_err(|e| e.to_string())?;
         }
-    }
-    let root = game_root(Path::new(exe_path))?;
-    let cfg = root.join("witcher_opt.cfg");
-    if cfg.exists() {
-        let _ = fs::remove_file(cfg);
     }
     fs::remove_file(path).map_err(|e| e.to_string())?;
     if restored_process {
@@ -592,4 +598,11 @@ pub fn rollback_optimization(pid: u32, exe_path: &str) -> Result<String, String>
     } else {
         Ok("Конфиг восстановлен. Процесс уже завершён или Win32 не разрешил восстановить его приоритет и affinity".to_string())
     }
+}
+
+pub fn backed_up_exe_path(pid: u32) -> Result<String, String> {
+    let path = backup_path(pid)?;
+    let backup: SavedBackup = serde_json::from_slice(&fs::read(path).map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?;
+    Ok(backup.exe_path)
 }
