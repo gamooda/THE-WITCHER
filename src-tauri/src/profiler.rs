@@ -7,7 +7,7 @@ use nvml_wrapper::Nvml;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -57,6 +57,7 @@ pub struct StaticInfo {
     pub logical_cores: usize,
     pub total_memory_mb: f64,
     pub dlls: Vec<String>,
+    pub dll_paths: Vec<String>,
     pub detected_hooks: Vec<String>,
     pub override_path: String,
     pub override_files: Vec<String>,
@@ -288,7 +289,10 @@ pub fn inspect_process(pid: u32) -> Result<StaticInfo, String> {
     let exe_path = process.exe().map(|p| p.to_path_buf()).unwrap_or_else(|| {
         module_paths(pid).first().map(PathBuf::from).unwrap_or_default()
     });
-    let dlls = module_names(pid);
+    let dll_paths = module_paths(pid);
+    let dlls: Vec<String> = dll_paths.iter()
+        .filter_map(|path| Path::new(path).file_name().map(|name| name.to_string_lossy().to_string()))
+        .collect();
     let hooks = detect_hooks(&dlls);
     let game_root = exe_path.parent().and_then(Path::parent).unwrap_or(Path::new("."));
     let override_path = game_root.join("Data").join("Override");
@@ -325,6 +329,7 @@ pub fn inspect_process(pid: u32) -> Result<StaticInfo, String> {
         logical_cores,
         total_memory_mb: system.total_memory() as f64 / 1_048_576.0,
         dlls,
+        dll_paths,
         detected_hooks: hooks,
         override_path: override_path.display().to_string(),
         override_files,
@@ -583,18 +588,283 @@ fn gpu_sample(nvml: Option<&Nvml>, wmi: Option<&WMIConnection>, pid: u32) -> Gpu
     GpuSample { utilization, vram_mb, process_vram_mb, clock_mhz, name }
 }
 
-fn parse_presentmon_line(line: &str, header: &mut Option<Vec<String>>) -> Option<f64> {
-    let mut reader = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_reader(line.as_bytes());
+fn parse_presentmon_line(
+    line: &str,
+    header: &mut Option<Vec<String>>,
+    previous_time: &mut Option<f64>,
+) -> Option<f64> {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(line.as_bytes());
     let record = reader.records().next()?.ok()?;
-    let values: Vec<String> = record.iter().map(|value| value.trim().trim_matches('\u{feff}').to_string()).collect();
-    if values.iter().any(|value| value.eq_ignore_ascii_case("MsBetweenPresents")) {
+    let values: Vec<String> = record.iter()
+        .map(|value| value.trim().trim_matches('\u{feff}').to_string())
+        .collect();
+
+    let is_header = values.iter().any(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "timeinseconds"
+                | "timeinms"
+                | "cpustarttime"
+                | "cpustarttimeinms"
+                | "cpustarttimeinseconds"
+                | "msbetweenpresents"
+                | "frametime"
+                | "msbetweenappstart"
+                | "dropped"
+                | "syncinterval"
+        )
+    });
+    if is_header {
         *header = Some(values);
+        *previous_time = None;
         return None;
     }
+
     let headers = header.as_ref()?;
-    let index = headers.iter().position(|value| value.eq_ignore_ascii_case("MsBetweenPresents"))?;
-    let value = values.get(index)?.parse::<f64>().ok()?;
-    if value.is_finite() && value > 0.0 && value < 10000.0 { Some(value) } else { None }
+    let find_column = |names: &[&str]| {
+        headers.iter().position(|value| {
+            names.iter().any(|name| value.eq_ignore_ascii_case(name))
+        })
+    };
+
+    let dropped_index = find_column(&["Dropped"]);
+    if let Some(index) = dropped_index {
+        let dropped = values.get(index).map(|value| value.to_ascii_lowercase());
+        if matches!(dropped.as_deref(), Some("1" | "true" | "yes" | "dropped")) {
+            return None;
+        }
+    }
+
+    let sync_interval_index = find_column(&["SyncInterval"]);
+    let _sync_interval = sync_interval_index
+        .and_then(|index| values.get(index))
+        .and_then(|value| value.parse::<i32>().ok());
+
+    let time_index = find_column(&[
+        "TimeInSeconds",
+        "CPUStartTime",
+        "TimeInMs",
+        "CPUStartTimeInMs",
+        "CPUStartTimeInSeconds",
+    ]);
+    let current_time = time_index
+        .and_then(|index| values.get(index))
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite());
+
+    let frame_index = find_column(&[
+        "MsBetweenPresents",
+        "FrameTime",
+        "MsBetweenAppStart",
+    ]);
+    if let Some(index) = frame_index {
+        if let Some(frame) = values.get(index).and_then(|value| value.parse::<f64>().ok()) {
+            if frame.is_finite() && frame > 0.0 && frame < 10000.0 {
+                if let Some(time) = current_time {
+                    *previous_time = Some(time);
+                }
+                return Some(frame);
+            }
+        }
+    }
+
+    let time = current_time?;
+    let index = time_index?;
+    let name = &headers[index];
+    let scale = if name.eq_ignore_ascii_case("TimeInSeconds")
+        || name.eq_ignore_ascii_case("CPUStartTimeInSeconds")
+    {
+        1000.0
+    } else {
+        1.0
+    };
+    let frame = previous_time.map(|previous| (time - previous) * scale);
+    *previous_time = Some(time);
+    frame.filter(|value| value.is_finite() && *value > 0.0 && *value < 10000.0)
+}
+
+struct PresentMonCsvReader {
+    path: PathBuf,
+    offset: u64,
+    pending: String,
+    header: Option<Vec<String>>,
+    previous_time: Option<f64>,
+}
+
+impl PresentMonCsvReader {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            offset: 0,
+            pending: String::new(),
+            header: None,
+            previous_time: None,
+        }
+    }
+
+    fn read_available(&mut self) -> Vec<f64> {
+        if let Ok(mut file) = File::open(&self.path) {
+            if file.seek(SeekFrom::Start(self.offset)).is_ok() {
+                let mut chunk = String::new();
+                if file.read_to_string(&mut chunk).is_ok() && !chunk.is_empty() {
+                    self.offset += chunk.len() as u64;
+                    self.pending.push_str(&chunk);
+                }
+            }
+        }
+        self.take_complete_lines()
+    }
+
+    fn finish(&mut self) -> Vec<f64> {
+        let mut frames = self.read_available();
+        let trailing = std::mem::take(&mut self.pending);
+        if !trailing.trim().is_empty() {
+            if let Some(frame) = parse_presentmon_line(
+                trailing.trim_end_matches(['\r', '\n']),
+                &mut self.header,
+                &mut self.previous_time,
+            ) {
+                frames.push(frame);
+            }
+        }
+        frames
+    }
+
+    fn take_complete_lines(&mut self) -> Vec<f64> {
+        let mut frames = Vec::new();
+        while let Some(position) = self.pending.find('\n') {
+            let line = self.pending[..position].to_string();
+            self.pending.drain(..=position);
+            if let Some(frame) = parse_presentmon_line(
+                line.trim_end_matches('\r'),
+                &mut self.header,
+                &mut self.previous_time,
+            ) {
+                frames.push(frame);
+            }
+        }
+        frames
+    }
+}
+
+fn presentmon_probe(exe: &Path) -> (String, Vec<String>, Vec<String>, String) {
+    match Command::new(exe)
+        .arg("--help")
+        .creation_flags(0x08000000)
+        .output()
+    {
+        Ok(output) => {
+            let stdout: Vec<String> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .take(3)
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect();
+            let stderr: Vec<String> = String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .take(3)
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect();
+            let version = stdout.iter().chain(stderr.iter())
+                .find(|line| line.to_ascii_lowercase().contains("presentmon"))
+                .cloned()
+                .unwrap_or_else(|| "Не удалось определить по --help".to_string());
+            let status = output.status.code()
+                .map(|code| format!("код {}", code))
+                .unwrap_or_else(|| "завершён сигналом".to_string());
+            (version, stdout, stderr, status)
+        }
+        Err(error) => (
+            "Не удалось определить".to_string(),
+            Vec::new(),
+            vec![format!("Ошибка запуска --help: {}", error)],
+            format!("ошибка: {}", error),
+        ),
+    }
+}
+
+fn stop_stale_presentmon_sessions() -> Vec<String> {
+    let output = match Command::new("logman")
+        .args(["query", "-ets"])
+        .creation_flags(0x08000000)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => return vec![format!("logman query -ets: {}", error)],
+    };
+
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let mut stopped = Vec::new();
+    for line in listing.lines() {
+        let name = line.split_whitespace().next().unwrap_or("").trim();
+        let lower = name.to_ascii_lowercase();
+        if lower == "presentmon"
+            || lower == "witcherprofiler"
+            || lower.starts_with("witcherprofiler_")
+        {
+            let result = Command::new("logman")
+                .args(["stop", name, "-ets"])
+                .creation_flags(0x08000000)
+                .output();
+            match result {
+                Ok(value) if value.status.success() => stopped.push(format!("{}: остановлена через logman", name)),
+                Ok(value) => stopped.push(format!(
+                    "{}: logman завершился с кодом {}",
+                    name,
+                    value.status.code().map(|code| code.to_string()).unwrap_or_else(|| "н/д".to_string())
+                )),
+                Err(error) => stopped.push(format!("{}: {}", name, error)),
+            }
+        }
+    }
+    if stopped.is_empty() {
+        if output.status.success() {
+            vec!["Зависшие сессии PresentMon/WitcherProfiler не найдены".to_string()]
+        } else {
+            vec![format!(
+                "logman query -ets завершился с кодом {}",
+                output.status.code().map(|code| code.to_string()).unwrap_or_else(|| "н/д".to_string())
+            )]
+        }
+    } else {
+        stopped
+    }
+}
+
+fn terminate_presentmon_session(exe: &Path, session_name: &str) -> String {
+    match Command::new(exe)
+        .arg("--session_name")
+        .arg(session_name)
+        .arg("--terminate_existing_session")
+        .creation_flags(0x08000000)
+        .output()
+    {
+        Ok(output) => format!(
+            "terminate_existing_session: код {}",
+            output.status.code().map(|code| code.to_string()).unwrap_or_else(|| "н/д".to_string())
+        ),
+        Err(error) => format!("terminate_existing_session: {}", error),
+    }
+}
+
+fn quote_command_argument(value: &str) -> String {
+    if value.chars().any(char::is_whitespace) || value.contains('"') {
+        format!("\"{}\"", value.replace('"', "\\\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn presentmon_csv_preview(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .map(|content| content.lines().take(3).map(str::to_string).collect())
+        .unwrap_or_else(|error| vec![format!("Не удалось прочитать временный CSV: {}", error)])
 }
 
 fn filetime_value(value: FILETIME) -> u64 {
@@ -714,7 +984,7 @@ fn build_analysis(info: &StaticInfo, aggregate: &Aggregate, stutters: &[StutterE
     findings.join("\n")
 }
 
-fn format_report(info: &StaticInfo, aggregate: &Aggregate, stutters: &[StutterEvent], analysis: &str, note: &str, gpu_name: Option<&str>, started: &str, ended: &str) -> String {
+fn format_report(info: &StaticInfo, aggregate: &Aggregate, stutters: &[StutterEvent], analysis: &str, note: &str, pm_diagnostics: &str, gpu_name: Option<&str>, started: &str, ended: &str) -> String {
     let mut report = String::new();
     report.push_str("WITCHER PROFILER — ОТЧЁТ ДИАГНОСТИКИ\n");
     report.push_str("====================================\n\n");
@@ -725,6 +995,9 @@ fn format_report(info: &StaticInfo, aggregate: &Aggregate, stutters: &[StutterEv
     report.push_str(&format!("Архитектура игры: {}\nLAA: {}\nАдресный лимит: {}\n", info.architecture, info.large_address_aware.map(|value| if value { "Включён" } else { "Выключен" }).unwrap_or("Не применимо/неизвестно"), info.address_space_limit));
     report.push_str(&format!("CPU Affinity: {}\nПриоритет: {}\n", info.affinity, info.priority));
     report.push_str(&format!("ETW/PresentMon: {}\n\n", note));
+    report.push_str("ДИАГНОСТИКА PRESENTMON\n----------------------\n");
+    report.push_str(pm_diagnostics);
+    report.push('\n');
     report.push_str("СВОДКА ЗАМЕРОВ\n--------------\n");
     report.push_str(&format!("Количество точек: {}\nСредняя общая загрузка CPU: {:.1}%\nПиковая загрузка логического ядра системы: {:.1}%\nСредняя загрузка процесса CPU: {:.1}%\n", aggregate.samples, aggregate.average_cpu(), aggregate.max_core_peak, if aggregate.samples == 0 { 0.0 } else { aggregate.process_cpu_sum / aggregate.samples as f64 }));
     let private = aggregate.private_peak.map(|value| format!("{:.0} МБ", value)).unwrap_or_else(|| "н/д".to_string());
@@ -737,10 +1010,10 @@ fn format_report(info: &StaticInfo, aggregate: &Aggregate, stutters: &[StutterEv
     report.push_str("АНАЛИЗ\n------\n");
     report.push_str(analysis);
     report.push_str("\n\nЗАГРУЖЕННЫЕ DLL\n---------------\n");
-    if info.dlls.is_empty() {
+    if info.dll_paths.is_empty() {
         report.push_str("Список DLL недоступен. Проверьте права на чтение модулей процесса.\n");
     } else {
-        for dll in &info.dlls { report.push_str(dll); report.push('\n'); }
+        for dll in &info.dll_paths { report.push_str(dll); report.push('\n'); }
     }
     report.push_str("\nОБНАРУЖЕННЫЕ ХУКИ\n-----------------\n");
     if info.detected_hooks.is_empty() {
@@ -797,23 +1070,44 @@ pub fn run_session(
     let started = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let report_path = logs_dir.join(format!("report_{}.txt", stamp));
     let metrics_path = logs_dir.join(format!("metrics_{}.csv", stamp));
-    let session_name = format!("WitcherProfiler_{}_{}", pid, stamp.replace('-', "_"));
+    let session_name = "WitcherProfiler".to_string();
     let presentmon_exe = std::env::current_exe().ok().and_then(|path| path.parent().map(|dir| dir.join("PresentMon.exe")));
+    let presentmon_csv_path = logs_dir.join(format!("presentmon_{}.csv", stamp));
+    let _ = fs::remove_file(&presentmon_csv_path);
+    let mut presentmon_csv = PresentMonCsvReader::new(presentmon_csv_path.clone());
     let mut presentmon: Option<Child> = None;
     let (pm_sender, pm_receiver) = mpsc::channel();
     let mut pm_readers = Vec::new();
-    let mut pm_header: Option<Vec<String>> = None;
-    let mut pm_stderr = VecDeque::new();
+    let mut pm_stdout = Vec::new();
+    let mut pm_stderr = Vec::new();
+    let mut pm_version = "PresentMon не запущен".to_string();
+    let mut pm_probe_stdout = Vec::new();
+    let mut pm_probe_stderr = Vec::new();
+    let mut pm_probe_status = "не выполнялась".to_string();
+    let mut stale_session_log = Vec::new();
+    let mut pm_shutdown_status = "PresentMon не запускался".to_string();
+    let mut pm_arguments: Vec<String> = Vec::new();
     let mut telemetry_note: String;
     if let Some(exe) = presentmon_exe.as_ref().filter(|path| path.exists()) {
+        let (version, probe_stdout, probe_stderr, probe_status) = presentmon_probe(exe);
+        pm_version = version;
+        pm_probe_stdout = probe_stdout;
+        pm_probe_stderr = probe_stderr;
+        pm_probe_status = probe_status;
+        stale_session_log = stop_stale_presentmon_sessions();
+        pm_shutdown_status = terminate_presentmon_session(exe, &session_name);
+        pm_arguments = vec![
+            "--process_id".to_string(),
+            pid.to_string(),
+            "--output_file".to_string(),
+            presentmon_csv_path.display().to_string(),
+            "--session_name".to_string(),
+            session_name.clone(),
+            "--stop_existing_session".to_string(),
+            "--no_console_stats".to_string(),
+        ];
         let child = Command::new(exe)
-            .arg("--process_id").arg(pid.to_string())
-            .arg("--output_stdout")
-            .arg("--v2_metrics")
-            .arg("--date_time")
-            .arg("--no_console_stats")
-            .arg("--session_name").arg(&session_name)
-            .arg("--terminate_on_proc_exit")
+            .args(&pm_arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -845,16 +1139,25 @@ pub fn run_session(
                 }
                 presentmon = Some(child);
                 telemetry_note = match privilege_note.as_deref() {
-                    Some(note) => format!("PresentMon запущен: ETW capture, CSV из stdout; {}", note),
-                    None => "PresentMon запущен: ETW capture, CSV из stdout.".to_string(),
+                    Some(note) => format!("PresentMon запущен: ETW capture, CSV: {}; {}", presentmon_csv_path.display(), note),
+                    None => format!("PresentMon запущен: ETW capture, CSV: {}.", presentmon_csv_path.display()),
                 };
             }
             Err(error) => {
-                telemetry_note = format!("Не удалось запустить PresentMon.exe: {}; код ОС: {}; {}", error, error.raw_os_error().map(|code| code.to_string()).unwrap_or_else(|| "н/д".to_string()), privilege_note.as_deref().unwrap_or("SeDebugPrivilege доступен"));
+                telemetry_note = format!(
+                    "Не удалось запустить PresentMon.exe: {}; код ОС: {}; {}",
+                    error,
+                    error.raw_os_error().map(|code| code.to_string()).unwrap_or_else(|| "н/д".to_string()),
+                    privilege_note.as_deref().unwrap_or("SeDebugPrivilege доступен")
+                );
             }
         }
     } else {
-        telemetry_note = format!("PresentMon.exe не найден рядом с профайлером: {}; {}", presentmon_exe.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| "путь приложения недоступен".to_string()), privilege_note.as_deref().unwrap_or("SeDebugPrivilege доступен"));
+        telemetry_note = format!(
+            "PresentMon.exe не найден рядом с профайлером: {}; {}",
+            presentmon_exe.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| "путь приложения недоступен".to_string()),
+            privilege_note.as_deref().unwrap_or("SeDebugPrivilege доступен")
+        );
     }
     let file = match File::create(&metrics_path) {
         Ok(file) => file,
@@ -940,22 +1243,23 @@ pub fn run_session(
             gpu = gpu_sample(nvml.as_ref(), wmi.as_ref(), pid);
             last_gpu_query = Instant::now();
         }
-        let mut new_frames = Vec::new();
         loop {
             match pm_receiver.try_recv() {
                 Ok(PresentMonMessage::Output(line)) => {
-                    if let Some(frame) = parse_presentmon_line(&line, &mut pm_header) { new_frames.push(frame); }
+                    if pm_stdout.len() < 3 && !line.trim().is_empty() {
+                        pm_stdout.push(line);
+                    }
                 }
                 Ok(PresentMonMessage::Error(line)) => {
-                    if !line.trim().is_empty() {
-                        pm_stderr.push_back(line);
-                        while pm_stderr.len() > 40 { pm_stderr.pop_front(); }
+                    if pm_stderr.len() < 3 && !line.trim().is_empty() {
+                        pm_stderr.push(line);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
         }
+        let new_frames = presentmon_csv.read_available();
         for frame in new_frames {
             aggregate.frames += 1;
             frames.push_back(frame);
@@ -1048,42 +1352,92 @@ pub fn run_session(
         thread::sleep(Duration::from_millis(100).saturating_sub(tick.elapsed()));
     }
     if let (Some(mut child), Some(exe)) = (presentmon.take(), presentmon_exe.as_ref()) {
-        let _ = Command::new(exe)
-            .arg("--session_name").arg(&session_name)
-            .arg("--terminate_existing_session")
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .creation_flags(0x08000000)
-            .spawn();
-        thread::sleep(Duration::from_millis(250));
-        if child.try_wait().ok().flatten().is_none() { let _ = child.kill(); }
-        let _ = child.wait();
-    }
-    for reader in pm_readers { let _ = reader.join(); }
-    loop {
-        match pm_receiver.try_recv() {
-            Ok(PresentMonMessage::Error(line)) if !line.trim().is_empty() => {
-                pm_stderr.push_back(line);
-                while pm_stderr.len() > 40 { pm_stderr.pop_front(); }
+        pm_shutdown_status = terminate_presentmon_session(exe, &session_name);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            for frame in presentmon_csv.read_available() {
+                aggregate.frames += 1;
+                frames.push_back(frame);
+                while frames.len() > 1000 { frames.pop_front(); }
             }
-            Ok(PresentMonMessage::Output(line)) => {
-                if let Some(frame) = parse_presentmon_line(&line, &mut pm_header) {
-                    aggregate.frames += 1;
-                    frames.push_back(frame);
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    pm_shutdown_status.push_str(&format!(
+                        "; процесс завершён, код {}",
+                        status.code().map(|code| code.to_string()).unwrap_or_else(|| "сигнал".to_string())
+                    ));
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(100)),
+                Err(error) => {
+                    pm_shutdown_status.push_str(&format!("; ошибка ожидания: {}", error));
+                    break;
                 }
             }
-            Ok(_) => {}
+        }
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+            pm_shutdown_status.push_str("; процесс принудительно завершён после ожидания сброса CSV");
+        }
+        let _ = child.wait();
+    }
+    for reader in pm_readers {
+        let _ = reader.join();
+    }
+    loop {
+        match pm_receiver.try_recv() {
+            Ok(PresentMonMessage::Output(line)) => {
+                if pm_stdout.len() < 3 && !line.trim().is_empty() {
+                    pm_stdout.push(line);
+                }
+            }
+            Ok(PresentMonMessage::Error(line)) => {
+                if pm_stderr.len() < 3 && !line.trim().is_empty() {
+                    pm_stderr.push(line);
+                }
+            }
             Err(_) => break,
         }
     }
+    for frame in presentmon_csv.finish() {
+        aggregate.frames += 1;
+        frames.push_back(frame);
+        while frames.len() > 1000 { frames.pop_front(); }
+    }
     if aggregate.frames == 0 && telemetry_note.contains("PresentMon запущен") {
-        let stderr = if pm_stderr.is_empty() { "stderr пуст".to_string() } else { pm_stderr.iter().cloned().collect::<Vec<_>>().join(" | ") };
-        telemetry_note = format!("PresentMon не передал ни одного кадра. stderr: {}", stderr);
+        let stderr = if pm_stderr.is_empty() { "stderr пуст".to_string() } else { pm_stderr.join(" | ") };
+        telemetry_note = format!("PresentMon не передал ни одного кадра. stderr: {}; временный CSV: {}", stderr, presentmon_csv_path.display());
     }
     let _ = csv.flush();
     drop(csv);
     let ended = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let analysis = build_analysis(&info, &aggregate, &stutters);
-    let report = format_report(&info, &aggregate, &stutters, &analysis, &telemetry_note, gpu.name.as_deref(), &started, &ended);
+    let pm_exe_text = presentmon_exe.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| "недоступен".to_string());
+    let pm_arguments_text = if pm_arguments.is_empty() {
+        "PresentMon не запускался".to_string()
+    } else {
+        format!(
+            "{} {}",
+            quote_command_argument(&pm_exe_text),
+            pm_arguments.iter().map(|argument| quote_command_argument(argument)).collect::<Vec<_>>().join(" ")
+        )
+    };
+    let pm_csv_lines = presentmon_csv_preview(&presentmon_csv_path);
+    let pm_diagnostics = format!(
+        "Версия: {}\nПуть: {}\nАргументы запуска: {}\nПроверка версии (--help): {}\nВывод --help stdout: {}\nВывод --help stderr: {}\nСтарые ETW-сессии: {}\nЗавершение PresentMon: {}\nПервые 3 строки stdout: {}\nПервые 3 строки stderr: {}\nПервые 3 строки временного CSV: {}\n",
+        pm_version,
+        pm_exe_text,
+        pm_arguments_text,
+        pm_probe_status,
+        if pm_probe_stdout.is_empty() { "пусто".to_string() } else { pm_probe_stdout.join(" | ") },
+        if pm_probe_stderr.is_empty() { "пусто".to_string() } else { pm_probe_stderr.join(" | ") },
+        if stale_session_log.is_empty() { "не выполнялась".to_string() } else { stale_session_log.join(" | ") },
+        pm_shutdown_status,
+        if pm_stdout.is_empty() { "пусто".to_string() } else { pm_stdout.join(" | ") },
+        if pm_stderr.is_empty() { "пусто".to_string() } else { pm_stderr.join(" | ") },
+        pm_csv_lines.join(" | ")
+    );
+    let report = format_report(&info, &aggregate, &stutters, &analysis, &telemetry_note, &pm_diagnostics, gpu.name.as_deref(), &started, &ended);
     let _ = fs::write(&report_path, report);
     let session_result = RecordingResult {
         report_path: report_path.display().to_string(),
