@@ -1,5 +1,7 @@
+mod optimizer;
 mod profiler;
 
+use optimizer::{apply_optimization, optimization_state, rollback_optimization, OptimizationResult, OptimizationState};
 use profiler::{inspect_process, list_processes, logs_path, run_session, ProcessEntry, RecordingResult, StaticInfo};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +12,7 @@ use tauri::State;
 #[derive(Default)]
 struct AppState {
     active: Mutex<Option<SessionControl>>,
+    optimized_pid: Mutex<Option<u32>>,
 }
 
 struct SessionControl {
@@ -49,14 +52,15 @@ fn start_recording(app: tauri::AppHandle, state: State<'_, AppState>, pid: u32) 
     if active.is_some() {
         return Err("Запись уже выполняется".to_string());
     }
-    inspect_process(pid)?;
+    let info = inspect_process(pid)?;
+    let optimized = *state.optimized_pid.lock().map_err(|e| e.to_string())? == Some(pid);
     let stop = Arc::new(AtomicBool::new(false));
     let result = Arc::new(Mutex::new(None));
     let worker_stop = stop.clone();
     let worker_result = result.clone();
     let handle = std::thread::Builder::new()
         .name(format!("witcher-profiler-{}", pid))
-        .spawn(move || run_session(app, pid, worker_stop, worker_result))
+        .spawn(move || run_session(app, pid, worker_stop, worker_result, optimized))
         .map_err(|e| e.to_string())?;
     *active = Some(SessionControl {
         stop,
@@ -79,6 +83,32 @@ fn stop_recording(state: State<'_, AppState>) -> Result<RecordingResult, String>
     result.ok_or_else(|| "Отчёт не был создан. Проверьте права на папку приложения.".to_string())
 }
 
+#[tauri::command]
+fn optimize_process(state: State<'_, AppState>, pid: u32) -> Result<OptimizationResult, String> {
+    let info = inspect_process(pid)?;
+    let result = apply_optimization(pid, &info.exe_path)?;
+    *state.optimized_pid.lock().map_err(|e| e.to_string())? = Some(pid);
+    Ok(result)
+}
+
+#[tauri::command]
+fn rollback_process_optimization(state: State<'_, AppState>, pid: u32) -> Result<String, String> {
+    let info = inspect_process(pid)?;
+    let result = rollback_optimization(pid, &info.exe_path)?;
+    let mut active = state.optimized_pid.lock().map_err(|e| e.to_string())?;
+    if *active == Some(pid) {
+        *active = None;
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+fn get_optimization_state(state: State<'_, AppState>, pid: u32) -> Result<OptimizationState, String> {
+    let info = inspect_process(pid)?;
+    let active = *state.optimized_pid.lock().map_err(|e| e.to_string())? == Some(pid);
+    Ok(optimization_state(pid, &info.exe_path, active))
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -88,7 +118,10 @@ fn main() {
             get_logs_folder,
             open_logs_folder,
             start_recording,
-            stop_recording
+            stop_recording,
+            optimize_process,
+            rollback_process_optimization,
+            get_optimization_state
         ])
         .run(tauri::generate_context!())
         .expect("Witcher Profiler failed to start");
