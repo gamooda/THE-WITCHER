@@ -75,7 +75,8 @@ fn stop_recording(state: State<'_, AppState>) -> Result<RecordingResult, String>
     if let Some(handle) = session.handle.take() {
         handle.join().map_err(|_| "Поток записи завершился с ошибкой".to_string())?;
     }
-    session.result.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "Отчёт не был создан. Проверьте права на папку приложения.".to_string())
+    let result = session.result.lock().map_err(|e| e.to_string())?.clone();
+    result.ok_or_else(|| "Отчёт не был создан. Проверьте права на папку приложения.".to_string())
 }
 
 fn main() {
