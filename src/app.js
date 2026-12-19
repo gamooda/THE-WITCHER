@@ -347,7 +347,16 @@ function drawMarker(ctx, marker, count, pad, innerW, innerH) {
   ctx.fillText("ОПТИМИЗАЦИЯ", Math.min(x + 4, pad + innerW - 74), pad + 10);
 }
 
-function drawOneChart(id, keys, maxValues, colors) {
+function chartSampleSet() {
+  const total = state.samples.length;
+  const step = Math.max(1, Math.ceil(total / 600));
+  const samples = [];
+  for (let index = 0; index < total; index += step) samples.push(state.samples[index]);
+  if (total && samples[samples.length - 1] !== state.samples[total - 1]) samples.push(state.samples[total - 1]);
+  return { samples, step };
+}
+
+function drawOneChart(id, samples, step, keys, maxValues, colors) {
   const canvas = el(id);
   const ctx = canvas.getContext("2d");
   const dpr = window.devicePixelRatio || 1;
@@ -371,22 +380,22 @@ function drawOneChart(id, keys, maxValues, colors) {
     ctx.lineTo(width - pad, y);
     ctx.stroke();
   }
-  const samples = state.samples.slice(-240);
   for (let i = 0; i < keys.length; i++) drawLine(ctx, samples, keys[i], maxValues[i], colors[i], pad, innerW, innerH, dpr);
-  const baseIndex = Math.max(0, state.sampleCount - samples.length);
-  const localMarker = state.optimizationMarker === null ? null : state.optimizationMarker - baseIndex;
+  const localMarker = state.optimizationMarker === null ? null : state.optimizationMarker / step;
   drawMarker(ctx, localMarker, samples.length, pad, innerW, innerH);
 }
 
 function drawCharts() {
   if (!el("fpsChart") || !el("cpuChart")) return;
-  const fpsValues = state.samples.slice(-240).map(sample => sample.fps).filter(value => Number.isFinite(value));
+  const chart = chartSampleSet();
+  const fpsValues = chart.samples.map(sample => sample.fps).filter(value => Number.isFinite(value));
   const maxFps = Math.max(60, ...fpsValues, 60);
-  const frameValues = state.samples.slice(-240).map(sample => sample.frametimeMs).filter(value => Number.isFinite(value));
+  const frameValues = chart.samples.map(sample => sample.frametimeMs).filter(value => Number.isFinite(value));
   const maxFrame = Math.max(30, ...frameValues, 30);
-  drawOneChart("fpsChart", ["fps", "frametimeMs"], [maxFps, maxFrame], ["#d3aa69", "#70a9d8"]);
-  drawOneChart("cpuChart", ["topThreadCpuPercent", "maxCorePercent", "cpuTotalPercent"], [100, 100, 100], ["#70cba1", "#d67e76", "#ae9be8"]);
-  el("fpsChartRange").textContent = state.samples.length ? state.samples.length + " сэмплов" : "Ожидание данных";
+  drawOneChart("fpsChart", chart.samples, chart.step, ["fps", "frametimeMs"], [maxFps, maxFrame], ["#d3aa69", "#70a9d8"]);
+  drawOneChart("cpuChart", chart.samples, chart.step, ["topThreadCpuPercent", "maxCorePercent", "cpuTotalPercent"], [100, 100, 100], ["#70cba1", "#d67e76", "#ae9be8"]);
+  const minutes = state.sampleCount / 600;
+  el("fpsChartRange").textContent = state.samples.length ? state.samples.length + " точек · " + format(minutes, 1) + " мин" : "Ожидание данных";
 }
 
 async function refreshOptimizationState() {
