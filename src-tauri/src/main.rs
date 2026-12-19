@@ -4,7 +4,7 @@ mod profiler;
 use optimizer::{apply_optimization, backed_up_exe_path, optimization_state, rollback_optimization, OptimizationResult, OptimizationState};
 use profiler::{inspect_process, list_processes, logs_path, run_session, ProcessEntry, RecordingResult, StaticInfo};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use tauri::State;
@@ -16,8 +16,11 @@ struct AppState {
 }
 
 struct SessionControl {
+    pid: u32,
     stop: Arc<AtomicBool>,
     result: Arc<Mutex<Option<RecordingResult>>>,
+    sample_index: Arc<AtomicUsize>,
+    optimization_marker: Arc<Mutex<Option<usize>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -56,15 +59,22 @@ fn start_recording(app: tauri::AppHandle, state: State<'_, AppState>, pid: u32) 
     let optimized = *state.optimized_pid.lock().map_err(|e| e.to_string())? == Some(pid);
     let stop = Arc::new(AtomicBool::new(false));
     let result = Arc::new(Mutex::new(None));
+    let sample_index = Arc::new(AtomicUsize::new(0));
+    let optimization_marker = Arc::new(Mutex::new(None));
     let worker_stop = stop.clone();
     let worker_result = result.clone();
+    let worker_sample_index = sample_index.clone();
+    let worker_optimization_marker = optimization_marker.clone();
     let handle = std::thread::Builder::new()
         .name(format!("witcher-profiler-{}", pid))
-        .spawn(move || run_session(app, pid, worker_stop, worker_result, optimized))
+        .spawn(move || run_session(app, pid, worker_stop, worker_result, worker_sample_index, worker_optimization_marker, optimized))
         .map_err(|e| e.to_string())?;
     *active = Some(SessionControl {
+        pid,
         stop,
         result,
+        sample_index,
+        optimization_marker,
         handle: Some(handle),
     });
     Ok("Запись запущена. Метрики обновляются в фоновом потоке.".to_string())
@@ -88,6 +98,15 @@ fn optimize_process(state: State<'_, AppState>, pid: u32) -> Result<Optimization
     let info = inspect_process(pid)?;
     let result = apply_optimization(pid, &info.exe_path)?;
     *state.optimized_pid.lock().map_err(|e| e.to_string())? = Some(pid);
+    if let Some(session) = state.active.lock().map_err(|e| e.to_string())?.as_ref() {
+        if session.pid == pid {
+            let index = session.sample_index.load(Ordering::Relaxed);
+            let mut marker = session.optimization_marker.lock().map_err(|e| e.to_string())?;
+            if marker.is_none() {
+                *marker = Some(index);
+            }
+        }
+    }
     Ok(result)
 }
 
