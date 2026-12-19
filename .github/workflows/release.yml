@@ -27,7 +27,7 @@ jobs:
           $asset = $release.assets | Where-Object { $_.name -match '^PresentMon-.*-x64\.exe$' } | Select-Object -First 1
           if (-not $asset) { throw "PresentMon x64 console executable was not found in the latest release" }
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "src-tauri/PresentMon.exe"
-          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/GameTechDev/PresentMon/main/LICENSE" -OutFile "src-tauri/PresentMon-LICENSE.txt"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/GameTechDev/PresentMon/main/LICENSE.txt" -OutFile "src-tauri/PresentMon-LICENSE.txt"
       - name: Install dependencies
         run: npm install
       - name: Build Windows executable
