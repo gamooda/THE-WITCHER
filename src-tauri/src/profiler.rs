@@ -297,7 +297,11 @@ pub fn inspect_process(pid: u32) -> Result<StaticInfo, String> {
         .filter_map(|path| Path::new(path).file_name().map(|name| name.to_string_lossy().to_string()))
         .collect();
     let non_system_dll_paths: Vec<String> = dll_paths.iter()
-        .filter(|path| !is_windows_system_module(path))
+        .filter(|path| {
+            !is_windows_system_module(path)
+                && (path.to_ascii_lowercase().ends_with(".dll")
+                    || path.to_ascii_lowercase().ends_with(".asi"))
+        })
         .cloned()
         .collect();
     let non_system_dlls: Vec<String> = non_system_dll_paths.iter()
