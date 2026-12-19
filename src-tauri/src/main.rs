@@ -17,7 +17,7 @@ struct AppState {
     optimized_pid: Mutex<Option<u32>>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OptimizationMarkerEvent {
     sample_index: usize,
