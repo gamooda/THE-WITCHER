@@ -94,7 +94,7 @@ fn stop_recording(state: State<'_, AppState>) -> Result<RecordingResult, String>
 }
 
 #[tauri::command]
-fn optimize_process(state: State<'_, AppState>, pid: u32) -> Result<OptimizationResult, String> {
+fn optimize_process(app: tauri::AppHandle, state: State<'_, AppState>, pid: u32) -> Result<OptimizationResult, String> {
     let info = inspect_process(pid)?;
     let result = apply_optimization(pid, &info.exe_path)?;
     *state.optimized_pid.lock().map_err(|e| e.to_string())? = Some(pid);
@@ -104,6 +104,7 @@ fn optimize_process(state: State<'_, AppState>, pid: u32) -> Result<Optimization
             let mut marker = session.optimization_marker.lock().map_err(|e| e.to_string())?;
             if marker.is_none() {
                 *marker = Some(index);
+                let _ = app.emit("optimization_marker", index);
             }
         }
     }
