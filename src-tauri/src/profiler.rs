@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -58,6 +58,7 @@ pub struct StaticInfo {
     pub total_memory_mb: f64,
     pub dlls: Vec<String>,
     pub dll_paths: Vec<String>,
+    pub non_system_dll_paths: Vec<String>,
     pub detected_hooks: Vec<String>,
     pub override_path: String,
     pub override_files: Vec<String>,
@@ -97,6 +98,7 @@ pub struct LiveMetrics {
 #[serde(rename_all = "camelCase")]
 pub struct StutterEvent {
     pub timestamp: String,
+    pub sample_index: usize,
     pub fps: f64,
     pub frametime_ms: f64,
     pub cpu_total_percent: f64,
@@ -119,6 +121,7 @@ pub struct RecordingResult {
     pub analysis: String,
     pub stutters: usize,
     pub samples: usize,
+    pub report_text: String,
 }
 
 #[derive(Deserialize)]
@@ -293,7 +296,14 @@ pub fn inspect_process(pid: u32) -> Result<StaticInfo, String> {
     let dlls: Vec<String> = dll_paths.iter()
         .filter_map(|path| Path::new(path).file_name().map(|name| name.to_string_lossy().to_string()))
         .collect();
-    let hooks = detect_hooks(&dlls);
+    let non_system_dll_paths: Vec<String> = dll_paths.iter()
+        .filter(|path| !is_windows_system_module(path))
+        .cloned()
+        .collect();
+    let non_system_dlls: Vec<String> = non_system_dll_paths.iter()
+        .filter_map(|path| Path::new(path).file_name().map(|name| name.to_string_lossy().to_string()))
+        .collect();
+    let hooks = detect_hooks(&non_system_dlls);
     let game_root = exe_path.parent().and_then(Path::parent).unwrap_or(Path::new("."));
     let override_path = game_root.join("Data").join("Override");
     let mut override_files = scan_override(&override_path);
@@ -330,6 +340,7 @@ pub fn inspect_process(pid: u32) -> Result<StaticInfo, String> {
         total_memory_mb: system.total_memory() as f64 / 1_048_576.0,
         dlls,
         dll_paths,
+        non_system_dll_paths,
         detected_hooks: hooks,
         override_path: override_path.display().to_string(),
         override_files,
@@ -380,6 +391,11 @@ fn scan_override(root: &Path) -> Vec<String> {
     }
     found.sort();
     found
+}
+
+fn is_windows_system_module(path: &str) -> bool {
+    let normalized = path.trim_start_matches(r"\?\").replace('/', "\\").to_ascii_lowercase();
+    normalized.starts_with(r"c:\windows\\")
 }
 
 fn detect_hooks(dlls: &[String]) -> Vec<String> {
@@ -984,62 +1000,205 @@ fn build_analysis(info: &StaticInfo, aggregate: &Aggregate, stutters: &[StutterE
     findings.join("\n")
 }
 
-fn format_report(info: &StaticInfo, aggregate: &Aggregate, stutters: &[StutterEvent], analysis: &str, note: &str, pm_diagnostics: &str, gpu_name: Option<&str>, started: &str, ended: &str) -> String {
+fn metric_values<F>(samples: &[LiveMetrics], selector: F) -> Vec<f64>
+where
+    F: Fn(&LiveMetrics) -> Option<f64>,
+{
+    samples.iter().filter_map(selector).filter(|value| value.is_finite()).collect()
+}
+
+fn percentile_value(values: &[f64], percentile: f64) -> f64 {
+    if values.len() == 1 {
+        return values[0];
+    }
+    let position = (values.len() - 1) as f64 * percentile;
+    let lower = position.floor() as usize;
+    let upper = position.ceil() as usize;
+    if lower == upper {
+        values[lower]
+    } else {
+        values[lower] + (values[upper] - values[lower]) * (position - lower as f64)
+    }
+}
+
+fn percentile_summary(mut values: Vec<f64>) -> String {
+    if values.is_empty() {
+        return "н/д".to_string();
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let min = values[0];
+    let p1 = percentile_value(&values, 0.01);
+    let p5 = percentile_value(&values, 0.05);
+    let median = percentile_value(&values, 0.5);
+    let average = values.iter().sum::<f64>() / values.len() as f64;
+    let max = *values.last().unwrap_or(&average);
+    format!("{:.2} / {:.2} / {:.2} / {:.2} / {:.2} / {:.2}", min, p1, p5, median, average, max)
+}
+
+fn average_metric<F>(samples: &[LiveMetrics], selector: F) -> Option<f64>
+where
+    F: Fn(&LiveMetrics) -> Option<f64>,
+{
+    let values = metric_values(samples, selector);
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.iter().sum::<f64>() / values.len() as f64)
+    }
+}
+
+fn phase_low_fps(samples: &[LiveMetrics]) -> Option<f64> {
+    let mut frames = metric_values(samples, |sample| sample.frametime_ms);
+    if frames.is_empty() {
+        return None;
+    }
+    frames.sort_by(|a, b| b.total_cmp(a));
+    let count = ((frames.len() as f64 * 0.01).ceil() as usize).max(1);
+    let average = frames.iter().take(count).sum::<f64>() / count as f64;
+    if average > 0.0 { Some(1000.0 / average) } else { None }
+}
+
+fn phase_stutter_count(stutters: &[StutterEvent], start: usize, end: usize) -> usize {
+    stutters.iter().filter(|event| event.sample_index >= start && event.sample_index < end).count()
+}
+
+fn comparison_line(label: &str, before: Option<f64>, after: Option<f64>, suffix: &str) -> String {
+    let before_text = before.map(|value| format!("{:.2}{}", value, suffix)).unwrap_or_else(|| "н/д".to_string());
+    let after_text = after.map(|value| format!("{:.2}{}", value, suffix)).unwrap_or_else(|| "н/д".to_string());
+    format!("{:<24} | {:>12} | {:>12}\n", label, before_text, after_text)
+}
+
+fn format_report(
+    info: &StaticInfo,
+    aggregate: &Aggregate,
+    stutters: &[StutterEvent],
+    samples: &[LiveMetrics],
+    optimization_marker: Option<usize>,
+    analysis: &str,
+    note: &str,
+    pm_diagnostics: &str,
+    gpu_name: Option<&str>,
+    started: &str,
+    ended: &str,
+) -> String {
     let mut report = String::new();
-    report.push_str("WITCHER PROFILER — ОТЧЁТ ДИАГНОСТИКИ\n");
-    report.push_str("====================================\n\n");
-    report.push_str(&format!("Начало: {}\nОкончание: {}\n", started, ended));
-    report.push_str(&format!("Процесс: {} (PID {})\nПуть: {}\n", info.process_name, info.process_id, info.exe_path));
-    report.push_str(&format!("Система: {}\nCPU: {}\nЛогических ядер: {}\nRAM: {:.0} МБ\n", info.operating_system, info.cpu_name, info.logical_cores, info.total_memory_mb));
-    report.push_str(&format!("GPU: {}\n", gpu_name.unwrap_or("Не определена / NVML недоступен")));
-    report.push_str(&format!("Архитектура игры: {}\nLAA: {}\nАдресный лимит: {}\n", info.architecture, info.large_address_aware.map(|value| if value { "Включён" } else { "Выключен" }).unwrap_or("Не применимо/неизвестно"), info.address_space_limit));
-    report.push_str(&format!("CPU Affinity: {}\nПриоритет: {}\n", info.affinity, info.priority));
-    report.push_str(&format!("ETW/PresentMon: {}\n\n", note));
-    report.push_str("ДИАГНОСТИКА PRESENTMON\n----------------------\n");
-    report.push_str(pm_diagnostics);
-    report.push('\n');
-    report.push_str("СВОДКА ЗАМЕРОВ\n--------------\n");
-    report.push_str(&format!("Количество точек: {}\nСредняя общая загрузка CPU: {:.1}%\nПиковая загрузка логического ядра системы: {:.1}%\nСредняя загрузка процесса CPU: {:.1}%\n", aggregate.samples, aggregate.average_cpu(), aggregate.max_core_peak, if aggregate.samples == 0 { 0.0 } else { aggregate.process_cpu_sum / aggregate.samples as f64 }));
-    let private = aggregate.private_peak.map(|value| format!("{:.0} МБ", value)).unwrap_or_else(|| "н/д".to_string());
-    let read = aggregate.read_peak.map(|value| format!("{:.2} МБ/с", value)).unwrap_or_else(|| "н/д".to_string());
-    let write = aggregate.write_peak.map(|value| format!("{:.2} МБ/с", value)).unwrap_or_else(|| "н/д".to_string());
-    let faults = aggregate.page_faults_peak.map(|value| format!("{:.0}", value)).unwrap_or_else(|| "н/д".to_string());
-    let thread_peak = aggregate.top_thread_cpu_peak.map(|value| format!("{:.1}%", value)).unwrap_or_else(|| "н/д".to_string());
-    let thread_average = if aggregate.top_thread_cpu_samples == 0 { "н/д".to_string() } else { format!("{:.1}%", aggregate.top_thread_cpu_sum / aggregate.top_thread_cpu_samples as f64) };
-    report.push_str(&format!("Средняя загрузка GPU: {}\nПик Working Set: {:.0} МБ\nПик Private Bytes: {}\nПик чтения: {}\nПик записи: {}\nПик Page Faults/sec: {}\nПик загрузки отдельного потока игры: {}\nСредняя загрузка максимального потока по точкам: {}\nКадров получено от PresentMon: {}\nЧисло статтеров: {}\n\n", average_optional(aggregate.average_gpu()), aggregate.working_set_peak, private, read, write, faults, thread_peak, thread_average, aggregate.frames, stutters.len()));
-    report.push_str("АНАЛИЗ\n------\n");
-    report.push_str(analysis);
-    report.push_str("\n\nЗАГРУЖЕННЫЕ DLL\n---------------\n");
-    if info.dll_paths.is_empty() {
-        report.push_str("Список DLL недоступен. Проверьте права на чтение модулей процесса.\n");
+    report.push_str("WITCHER PROFILER | AI PERFORMANCE REPORT\n");
+    report.push_str("=========================================\n");
+    report.push_str(&format!("Период: {} — {}\n", started, ended));
+    report.push_str(&format!("Процесс: {} | PID: {}\nПуть: {}\n", info.process_name, info.process_id, info.exe_path));
+    report.push_str(&format!("ОС: {} | CPU: {} | Ядер: {} | RAM: {:.0} МБ\n", info.operating_system, info.cpu_name, info.logical_cores, info.total_memory_mb));
+    report.push_str(&format!("GPU: {}\nАрхитектура: {} | LAA: {} | Адресный лимит: {}\n", gpu_name.unwrap_or("н/д"), info.architecture, info.large_address_aware.map(|value| if value { "Включён" } else { "Выключен" }).unwrap_or("н/д"), info.address_space_limit));
+    report.push_str(&format!("Приоритет: {} | Affinity: {}\n", info.priority, info.affinity));
+    report.push_str(&format!("Точек телеметрии: {} | Кадров PresentMon: {} | Статтеров: {}\n", aggregate.samples, aggregate.frames, stutters.len()));
+    report.push_str(&format!("PresentMon: {}\n\n", note));
+
+    report.push_str("НЕСИСТЕМНЫЕ DLL / МОДЫ\n----------------------\n");
+    if info.non_system_dll_paths.is_empty() {
+        report.push_str("Не обнаружены или список модулей недоступен.\n");
     } else {
-        for dll in &info.dll_paths { report.push_str(dll); report.push('\n'); }
-    }
-    report.push_str("\nОБНАРУЖЕННЫЕ ХУКИ\n-----------------\n");
-    if info.detected_hooks.is_empty() {
-        report.push_str("Подозрительные имена DLL не обнаружены или список модулей недоступен.\n");
-    } else {
-        for hook in &info.detected_hooks { report.push_str(hook); report.push('\n'); }
-    }
-    report.push_str(&format!("\nDATA/OVERRIDE И СИСТЕМНЫЕ ФАЙЛЫ: {}\n----------------\n", info.override_path));
-    if info.override_files.is_empty() {
-        report.push_str("Файлы не найдены или папка отсутствует.\n");
-    } else {
-        for file in &info.override_files { report.push_str(file); report.push('\n'); }
-    }
-    report.push_str("\nХРОНОЛОГИЯ СТАТТЕРОВ\n-------------------\n");
-    if stutters.is_empty() {
-        report.push_str(if aggregate.frames == 0 { "Нет данных PresentMon; отсутствие статтеров не подтверждено.\n" } else { "Статтеры не зарегистрированы.\n" });
-    } else {
-        for (index, event) in stutters.iter().enumerate() {
-            let read = event.disk_read_mb_s.map(|value| format!("{:.2}", value)).unwrap_or_else(|| "н/д".to_string());
-            let write = event.disk_write_mb_s.map(|value| format!("{:.2}", value)).unwrap_or_else(|| "н/д".to_string());
-            let faults = event.page_faults_sec.map(|value| format!("{:.0}", value)).unwrap_or_else(|| "н/д".to_string());
-            let thread = event.top_thread_cpu_percent.map(|value| format!("{:.1}%", value)).unwrap_or_else(|| "н/д".to_string());
-            report.push_str(&format!("{}. {} | {:.1} FPS | {:.2} мс | CPU {:.1}% | ядро системы {:.1}% | поток игры {} | GPU {} | RAM {:.0} МБ | диск чтение {} МБ/с запись {} МБ/с | PF/s {}\nПричина/контекст: {}\n", index + 1, event.timestamp, event.fps, event.frametime_ms, event.cpu_total_percent, event.max_core_percent, thread, event.gpu_percent.map(|value| format!("{:.1}%", value)).unwrap_or_else(|| "н/д".to_string()), event.working_set_mb, read, write, faults, event.reason));
+        for path in info.non_system_dll_paths.iter().take(40) {
+            report.push_str(path);
+            report.push('\n');
+        }
+        if info.non_system_dll_paths.len() > 40 {
+            report.push_str(&format!("... ещё {} модулей\n", info.non_system_dll_paths.len() - 40));
         }
     }
-    report
+    report.push_str(&format!("Хуки: {}\n", if info.detected_hooks.is_empty() { "нет".to_string() } else { info.detected_hooks.join("; ") }));
+    let override_files: Vec<&String> = info.override_files.iter()
+        .filter(|path| !path.starts_with("System\\\\") && !path.starts_with("System/"))
+        .collect();
+    report.push_str(&format!("Data/Override: {} файлов | путь: {}\n", override_files.len(), info.override_path));
+    for path in override_files.iter().take(12) {
+        report.push_str(&format!("  {}\n", path));
+    }
+    if override_files.len() > 12 {
+        report.push_str(&format!("  ... ещё {} файлов\n", override_files.len() - 12));
+    }
+    report.push('\n');
+
+    report.push_str("ДО / ПОСЛЕ ОПТИМИЗАЦИИ\n----------------------\n");
+    if let Some(marker) = optimization_marker {
+        let split = marker.min(samples.len());
+        let before = &samples[..split];
+        let after = &samples[split..];
+        report.push_str(&format!("{:<24} | {:>12} | {:>12}\n", "Метрика", "ДО", "ПОСЛЕ"));
+        report.push_str("-------------------------+--------------+--------------\n");
+        report.push_str(&comparison_line("Средний FPS", average_metric(before, |s| s.fps), average_metric(after, |s| s.fps), ""));
+        report.push_str(&comparison_line("1% Low FPS", phase_low_fps(before), phase_low_fps(after), ""));
+        report.push_str(&comparison_line("Frametime avg", average_metric(before, |s| s.frametime_ms), average_metric(after, |s| s.frametime_ms), " ms"));
+        report.push_str(&comparison_line("Main thread avg", average_metric(before, |s| s.top_thread_cpu_percent), average_metric(after, |s| s.top_thread_cpu_percent), "%"));
+        report.push_str(&comparison_line("Peak core avg", average_metric(before, |s| Some(s.max_core_percent)), average_metric(after, |s| Some(s.max_core_percent)), "%"));
+        report.push_str(&comparison_line("GPU avg", average_metric(before, |s| s.gpu_percent), average_metric(after, |s| s.gpu_percent), "%"));
+        let disk_before = average_metric(before, |s| Some(s.disk_read_mb_s.unwrap_or(0.0) + s.disk_write_mb_s.unwrap_or(0.0)));
+        let disk_after = average_metric(after, |s| Some(s.disk_read_mb_s.unwrap_or(0.0) + s.disk_write_mb_s.unwrap_or(0.0)));
+        report.push_str(&comparison_line("Disk R+W avg", disk_before, disk_after, " MB/s"));
+        report.push_str(&format!("{:<24} | {:>12} | {:>12}\n", "Stutters", phase_stutter_count(stutters, 0, split), phase_stutter_count(stutters, split, samples.len())));
+    } else {
+        report.push_str("Оптимизация во время записи не применялась; сравнительная выборка отсутствует.\n");
+    }
+    report.push('\n');
+
+    report.push_str("ПЕРЦЕНТИЛИ МЕТРИК\n-----------------\n");
+    report.push_str("Формат: Min / P1 / P5 / Median / Avg / Max\n");
+    let rows = [
+        ("FPS", metric_values(samples, |s| s.fps), ""),
+        ("1% Low FPS", metric_values(samples, |s| s.low_1_fps), ""),
+        ("Frametime ms", metric_values(samples, |s| s.frametime_ms), ""),
+        ("Main thread %", metric_values(samples, |s| s.top_thread_cpu_percent), ""),
+        ("Peak core %", metric_values(samples, |s| Some(s.max_core_percent)), ""),
+        ("Total CPU %", metric_values(samples, |s| Some(s.cpu_total_percent)), ""),
+        ("Process CPU %", metric_values(samples, |s| Some(s.process_cpu_percent)), ""),
+        ("GPU %", metric_values(samples, |s| s.gpu_percent), ""),
+        ("Working set MB", metric_values(samples, |s| Some(s.working_set_mb)), ""),
+        ("Private bytes MB", metric_values(samples, |s| s.private_bytes_mb), ""),
+        ("GPU VRAM MB", metric_values(samples, |s| s.gpu_vram_mb), ""),
+        ("Process VRAM MB", metric_values(samples, |s| s.process_gpu_vram_mb), ""),
+        ("Disk read MB/s", metric_values(samples, |s| s.disk_read_mb_s), ""),
+        ("Disk write MB/s", metric_values(samples, |s| s.disk_write_mb_s), ""),
+        ("Page faults/s", metric_values(samples, |s| s.page_faults_sec), ""),
+    ];
+    for (label, values, _) in rows {
+        report.push_str(&format!("{:<20} {}\n", label, percentile_summary(values)));
+    }
+    report.push('\n');
+
+    report.push_str("ПЕРВИЧНЫЙ ВЕРДИКТ\n-----------------\n");
+    report.push_str(analysis);
+    report.push_str("\n\nТОП-15 СТАТТЕРОВ | САМЫЕ ТЯЖЁЛЫЕ\n--------------------------------\n");
+    let mut ranked: Vec<&StutterEvent> = stutters.iter().collect();
+    ranked.sort_by(|a, b| b.frametime_ms.total_cmp(&a.frametime_ms));
+    if ranked.is_empty() {
+        report.push_str("Статтеры не зарегистрированы.\n");
+    } else {
+        for (index, event) in ranked.iter().take(15).enumerate() {
+            report.push_str(&format!(
+                "{:02}. {} | FPS {:.1} | {:.2} ms | Thread {:.1}% (TID {}) | Core {:.1}% | GPU {} | Disk R/W {}/{} MB/s | PF/s {} | {}\n",
+                index + 1,
+                event.timestamp,
+                event.fps,
+                event.frametime_ms,
+                event.top_thread_cpu_percent.unwrap_or(0.0),
+                event.top_thread_id.map(|value| value.to_string()).unwrap_or_else(|| "н/д".to_string()),
+                event.max_core_percent,
+                event.gpu_percent.map(|value| format!("{:.1}%", value)).unwrap_or_else(|| "н/д".to_string()),
+                event.disk_read_mb_s.map(|value| format!("{:.2}", value)).unwrap_or_else(|| "н/д".to_string()),
+                event.disk_write_mb_s.map(|value| format!("{:.2}", value)).unwrap_or_else(|| "н/д".to_string()),
+                event.page_faults_sec.map(|value| format!("{:.0}", value)).unwrap_or_else(|| "н/д".to_string()),
+                event.reason
+            ));
+        }
+    }
+    report.push_str("\nPRESENTMON DIAGNOSTICS\n---------------------\n");
+    report.push_str(&format!("{}\n", pm_diagnostics));
+    let max_chars = 14500usize;
+    let mut chars = report.chars();
+    let compact: String = chars.by_ref().take(max_chars - 55).collect();
+    if chars.next().is_some() {
+        format!("{}...\n[Отчёт сокращён до лимита 14500 символов]\n", compact)
+    } else {
+        report
+    }
 }
 
 fn average_optional(value: Option<f64>) -> String {
@@ -1051,6 +1210,8 @@ pub fn run_session(
     pid: u32,
     stop: Arc<AtomicBool>,
     result: Arc<Mutex<Option<RecordingResult>>>,
+    sample_index: Arc<AtomicUsize>,
+    optimization_marker: Arc<Mutex<Option<usize>>>,
     optimized: bool,
 ) {
     let info = match inspect_process(pid) {
@@ -1180,6 +1341,7 @@ pub fn run_session(
     let mut frames = VecDeque::new();
     let mut aggregate = Aggregate::new();
     let mut stutters = Vec::new();
+    let mut session_samples: Vec<LiveMetrics> = Vec::new();
     let mut previous_read: Option<u64> = None;
     let mut previous_write: Option<u64> = None;
     let mut previous_faults: Option<u64> = None;
@@ -1281,6 +1443,7 @@ pub fn run_session(
                     if reasons.is_empty() { reasons.push("причина не определена по доступным счётчикам".to_string()); }
                     stutters.push(StutterEvent {
                         timestamp: time,
+                        sample_index: session_samples.len(),
                         fps,
                         frametime_ms: frame,
                         cpu_total_percent: cpu_total,
@@ -1347,6 +1510,8 @@ pub fn run_session(
             telemetry_note: telemetry_note.clone(),
         };
         aggregate.add(&live);
+        session_samples.push(live.clone());
+        sample_index.store(session_samples.len(), Ordering::Relaxed);
         if let Err(error) = csv.serialize(&live) { telemetry_note = format!("Ошибка записи CSV: {}", error); }
         let _ = app.emit("metrics", &live);
         thread::sleep(Duration::from_millis(100).saturating_sub(tick.elapsed()));
@@ -1437,14 +1602,28 @@ pub fn run_session(
         if pm_stderr.is_empty() { "пусто".to_string() } else { pm_stderr.join(" | ") },
         pm_csv_lines.join(" | ")
     );
-    let report = format_report(&info, &aggregate, &stutters, &analysis, &telemetry_note, &pm_diagnostics, gpu.name.as_deref(), &started, &ended);
-    let _ = fs::write(&report_path, report);
+    let marker = optimization_marker.lock().ok().and_then(|value| *value);
+    let report = format_report(
+        &info,
+        &aggregate,
+        &stutters,
+        &session_samples,
+        marker,
+        &analysis,
+        &telemetry_note,
+        &pm_diagnostics,
+        gpu.name.as_deref(),
+        &started,
+        &ended,
+    );
+    let _ = fs::write(&report_path, &report);
     let session_result = RecordingResult {
         report_path: report_path.display().to_string(),
         metrics_path: metrics_path.display().to_string(),
         analysis,
         stutters: stutters.len(),
         samples: aggregate.samples,
+        report_text: report,
     };
     if let Ok(mut guard) = result.lock() { *guard = Some(session_result.clone()); }
     let _ = app.emit("recording_finished", &session_result);
