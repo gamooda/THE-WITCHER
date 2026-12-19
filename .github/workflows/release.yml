@@ -1,0 +1,57 @@
+name: Windows Release
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Download PresentMon
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/GameTechDev/PresentMon/releases/latest"
+          $asset = $release.assets | Where-Object { $_.name -match '^PresentMon-.*-x64\.exe$' } | Select-Object -First 1
+          if (-not $asset) { throw "PresentMon x64 console executable was not found in the latest release" }
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "src-tauri/PresentMon.exe"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/GameTechDev/PresentMon/main/LICENSE.txt" -OutFile "src-tauri/PresentMon-LICENSE.txt"
+      - name: Install dependencies
+        run: npm install
+      - name: Build Windows executable
+        run: npm run build
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+      - name: Prepare portable ZIP
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "src-tauri/target/release" -Filter "*.exe" -File | Where-Object { $_.Name -match "^(WitcherProfiler|witcher-profiler)\.exe$" } | Select-Object -First 1
+          if (-not $exe) { throw "Witcher Profiler executable was not produced" }
+          $stage = "portable/WitcherProfiler"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe.FullName "$stage/WitcherProfiler.exe" -Force
+          Copy-Item "src-tauri/PresentMon.exe" "$stage/PresentMon.exe" -Force
+          Copy-Item "src-tauri/PresentMon-LICENSE.txt" "$stage/PresentMon-LICENSE.txt" -Force
+          Copy-Item "README.md" "$stage/README.txt" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "WitcherProfiler.zip" -Force
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "build-${{ github.run_number }}"
+          name: "WitcherProfiler build ${{ github.run_number }}"
+          body: "Portable Windows x64 build of Witcher Profiler. The archive includes PresentMon for ETW frame timing."
+          files: WitcherProfiler.zip
+          make_latest: true
+          token: "${{ secrets.GITHUB_TOKEN }}"
