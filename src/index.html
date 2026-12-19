@@ -12,140 +12,139 @@
     <header class="topbar">
       <div class="brand">
         <div class="brand-mark">W</div>
-        <div>
+        <div class="brand-copy">
           <div class="brand-title">WITCHER PROFILER</div>
           <div class="brand-subtitle">THE WITCHER: ENHANCED EDITION</div>
         </div>
       </div>
-      <div class="top-status">
-        <span class="status-dot" id="statusDot"></span>
-        <span id="statusText">Ожидание процесса</span>
+      <div class="toolbar">
+        <select id="processSelect" aria-label="Запущенный процесс"></select>
+        <button class="button button-muted icon-button" id="refreshButton" title="Обновить список">↻</button>
+        <button class="button button-record" id="startButton" disabled>Начать запись</button>
+        <button class="button button-stop" id="stopButton" disabled>Остановить</button>
+        <button class="button button-optimizer" id="optimizeButton" disabled>Оптимизировать</button>
+        <button class="button button-rollback" id="rollbackButton" disabled>Откатить</button>
+        <button class="button button-muted" id="logsButton">Папка логов</button>
       </div>
+      <div class="statusline">
+        <span class="status-chip" id="optimizationStatus">Оптимизация не активна</span>
+        <span class="top-status"><span class="status-dot" id="statusDot"></span><span id="statusText">Ожидание процесса</span></span>
+      </div>
+      <div class="selected-path" id="selectedPath">Выберите witcher.exe или другой процесс</div>
     </header>
 
     <main>
-      <section class="panel process-panel">
-        <div class="section-heading">
-          <div>
-            <div class="eyebrow">TARGET PROCESS</div>
-            <h1>Выбор процесса</h1>
-          </div>
-          <button class="button button-muted" id="refreshButton">Обновить список</button>
-        </div>
-        <div class="process-controls">
-          <select id="processSelect" aria-label="Запущенный процесс"></select>
-          <button class="button button-primary" id="inspectButton">Проверить</button>
-        </div>
-        <div class="selected-path" id="selectedPath">Выберите witcher.exe или другой процесс для диагностики</div>
-        <div class="process-meta" id="processMeta">
-          <div class="meta-item"><span>PID</span><strong id="metaPid">—</strong></div>
-          <div class="meta-item"><span>Архитектура</span><strong id="metaArch">—</strong></div>
-          <div class="meta-item"><span>CPU Affinity</span><strong id="metaAffinity">—</strong></div>
-          <div class="meta-item"><span>Приоритет</span><strong id="metaPriority">—</strong></div>
-          <div class="meta-item"><span>Лимит памяти</span><strong id="metaLimit">—</strong></div>
-          <div class="meta-item"><span>Data/Override</span><strong id="metaOverrides">—</strong></div>
-        </div>
-        <div class="actions">
-          <button class="button button-record" id="startButton" disabled>Начать запись лога</button>
-          <button class="button button-stop" id="stopButton" disabled>Остановить</button>
-          <button class="button button-optimizer" id="optimizeButton" disabled>Оптимизировать (Экспериментально)</button>
-          <button class="button button-rollback" id="rollbackButton" disabled>Откатить настройки</button>
-          <button class="button button-muted" id="logsButton">Открыть папку с логами</button>
-        </div>
-        <div class="optimization-status" id="optimizationStatus">Оптимизация не активна. Перед изменениями создаются резервные копии конфигов и параметров процесса.</div>
-        <div class="helper" id="captureNote">FPS и frametime считываются через ETW/PresentMon. Witcher Profiler запускается с правами администратора.</div>
-      </section>
-
       <section class="metrics-grid">
         <article class="metric-card hero-card">
           <div class="metric-label">ТЕКУЩИЙ FPS</div>
           <div class="metric-value" id="fpsValue">—</div>
-          <div class="metric-foot"><span>Средний</span><strong id="avgFpsValue">—</strong><span>1% Low</span><strong id="lowFpsValue">—</strong></div>
+          <div class="metric-foot"><span>AVG</span><strong id="avgFpsValue">—</strong><span>1% LOW</span><strong id="lowFpsValue">—</strong></div>
         </article>
         <article class="metric-card">
-          <div class="metric-label">FRAME TIME</div>
+          <div class="metric-label">FRAMETIME</div>
           <div class="metric-value"><span id="frameValue">—</span><small>мс</small></div>
-          <div class="metric-foot"><span>Порог статтера</span><strong>20 мс</strong></div>
-        </article>
-        <article class="metric-card">
-          <div class="metric-label">МАКС. ЯДРО CPU</div>
-          <div class="metric-value"><span id="coreValue">—</span><small>%</small></div>
-          <div class="metric-foot"><span>Вся система</span><strong id="cpuTotalValue">—</strong></div>
+          <div class="metric-foot"><span>Норма</span><strong>до 20 мс</strong></div>
         </article>
         <article class="metric-card thread-card">
           <div class="metric-label">МАКС. ПОТОК ИГРЫ</div>
           <div class="metric-value"><span id="threadValue">—</span><small>%</small></div>
-          <div class="metric-foot"><span>Thread ID</span><strong id="threadIdValue">—</strong></div>
+          <div class="metric-foot"><span>TID</span><strong id="threadIdValue">—</strong></div>
+        </article>
+        <article class="metric-card">
+          <div class="metric-label">МАКС. ЯДРО CPU</div>
+          <div class="metric-value"><span id="coreValue">—</span><small>%</small></div>
+          <div class="metric-foot"><span>Общая CPU</span><strong id="cpuTotalValue">—</strong></div>
         </article>
         <article class="metric-card">
           <div class="metric-label">GPU</div>
           <div class="metric-value"><span id="gpuValue">—</span><small>%</small></div>
           <div class="metric-foot"><span>Частота</span><strong id="gpuClockValue">—</strong></div>
         </article>
-        <article class="metric-card">
-          <div class="metric-label">RAM ПРОЦЕССА</div>
-          <div class="metric-value"><span id="ramValue">—</span><small>МБ</small></div>
-          <div class="metric-foot"><span>Private Bytes</span><strong id="privateValue">—</strong></div>
+        <article class="metric-card memory-card">
+          <div class="metric-label">RAM / VRAM</div>
+          <div class="metric-dual"><strong id="ramValue">—</strong><strong id="vramValue">—</strong></div>
+          <div class="metric-foot"><span>Private</span><strong id="privateValue">—</strong><span>Процесс VRAM</span><strong id="processVramValue">—</strong></div>
         </article>
         <article class="metric-card">
-          <div class="metric-label">GPU MEMORY</div>
-          <div class="metric-value"><span id="vramValue">—</span><small>МБ</small></div>
-          <div class="metric-foot"><span>Процесс</span><strong id="processVramValue">—</strong></div>
-        </article>
-        <article class="metric-card">
-          <div class="metric-label">DISK READ / WRITE</div>
+          <div class="metric-label">ДИСК / PF/S</div>
           <div class="metric-value disk-value"><span id="diskReadValue">—</span><small>/</small><span id="diskWriteValue">—</span></div>
-          <div class="metric-foot"><span>МБ/с</span><strong id="pageFaultValue">PF/s —</strong></div>
+          <div class="metric-foot"><span>Read / Write МБ/с</span><strong id="pageFaultValue">PF/s —</strong></div>
         </article>
         <article class="metric-card stutter-card">
-          <div class="metric-label">ЗАФИКСИРОВАНО СТАТТЕРОВ</div>
+          <div class="metric-label">СТАТТЕРЫ</div>
           <div class="metric-value" id="stutterValue">0</div>
-          <div class="metric-foot"><span>События с просадкой</span><strong id="sampleValue">0 точек</strong></div>
+          <div class="metric-foot"><span>Сэмплы</span><strong id="sampleValue">0</strong><span>точек</span></div>
         </article>
       </section>
 
-      <section class="panel chart-panel">
-        <div class="section-heading">
+      <section class="panel telemetry-panel">
+        <div class="panel-heading">
           <div>
             <div class="eyebrow">LIVE TELEMETRY</div>
-            <h2>Динамика производительности</h2>
+            <h1>Графики производительности</h1>
           </div>
-          <div class="legend"><span class="legend-fps"></span> FPS <span class="legend-frame"></span> Frametime</div>
+          <div class="legend">
+            <span class="legend-item"><i class="legend-fps"></i>FPS</span>
+            <span class="legend-item"><i class="legend-frame"></i>Frametime</span>
+            <span class="legend-item"><i class="legend-thread"></i>Main thread</span>
+            <span class="legend-item"><i class="legend-core"></i>Peak core</span>
+            <span class="legend-item"><i class="legend-cpu"></i>Total CPU</span>
+          </div>
         </div>
-        <canvas id="chart" width="1000" height="220"></canvas>
+        <div class="charts-grid">
+          <article class="chart-card">
+            <div class="chart-title"><span>FPS / FRAMETIME</span><span id="fpsChartRange">Ожидание данных</span></div>
+            <canvas id="fpsChart"></canvas>
+          </article>
+          <article class="chart-card">
+            <div class="chart-title"><span>CPU THREADS / LOAD</span><span id="cpuChartRange">0–100%</span></div>
+            <canvas id="cpuChart"></canvas>
+          </article>
+        </div>
+        <section class="compare-panel" id="comparePanel">
+          <div class="compare-heading">
+            <div><strong>ДО / ПОСЛЕ ОПТИМИЗАЦИИ</strong><span id="compareState">Сравнение появится после применения во время записи</span></div>
+            <span class="compare-marker" id="compareMarker">MARKER: —</span>
+          </div>
+          <div class="compare-table-wrap">
+            <table class="compare-table">
+              <thead><tr><th>Метрика</th><th>ДО</th><th>ПОСЛЕ</th></tr></thead>
+              <tbody id="compareBody">
+                <tr><td>FPS / 1% Low</td><td>—</td><td>—</td></tr>
+                <tr><td>Frametime</td><td>—</td><td>—</td></tr>
+                <tr><td>Main thread / Peak core</td><td>—</td><td>—</td></tr>
+                <tr><td>Статтеры</td><td>—</td><td>—</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
       </section>
 
       <section class="detail-grid">
         <article class="panel detail-panel">
-          <div class="eyebrow">MODULES</div>
-          <h2>Загруженные DLL и хуки</h2>
-          <div id="dllSummary" class="empty-state">Сначала проверьте выбранный процесс</div>
-          <div id="dllList" class="tag-list"></div>
-        </article>
-        <article class="panel detail-panel">
-          <div class="eyebrow">MOD CONTENT</div>
-          <h2>Файлы Data/Override</h2>
-          <div id="overrideSummary" class="empty-state">Папка не проверена</div>
-          <div id="overrideList" class="file-list"></div>
-        </article>
-      </section>
-
-      <section class="panel analysis-panel">
-        <div class="section-heading">
-          <div>
-            <div class="eyebrow">SESSION ANALYSIS</div>
-            <h2>Первичный анализ</h2>
+          <div class="panel-heading">
+            <div><div class="eyebrow">MODS & HOOKS</div><h2>Моды и хуки</h2></div>
+            <span class="detail-count" id="dllSummary">—</span>
           </div>
-          <span class="analysis-state" id="analysisState">Ожидает завершения записи</span>
-        </div>
-        <div id="analysisText" class="analysis-text">После остановки записи приложение сформирует отчёт с оценкой наиболее вероятного узкого места.</div>
-        <div class="report-paths" id="reportPaths"></div>
+          <div id="dllList" class="tag-list"></div>
+          <div class="override-line"><strong>Data/Override</strong><span id="overrideSummary">Не проверено</span></div>
+          <div class="detail-note" id="overridePath"></div>
+        </article>
+        <article class="panel detail-panel analysis-panel">
+          <div class="panel-heading">
+            <div><div class="eyebrow">SESSION VERDICT</div><h2>Первичный анализ и вердикт</h2></div>
+            <span class="analysis-state" id="analysisState">Ожидание</span>
+          </div>
+          <div id="analysisText" class="analysis-text">Выберите процесс и начните запись телеметрии.</div>
+          <div class="analysis-actions">
+            <button class="button button-copy" id="copyReportButton" disabled>Скопировать отчёт для ИИ</button>
+            <span id="copyStatus"></span>
+          </div>
+          <div class="report-paths" id="reportPaths"></div>
+        </article>
       </section>
+      <div class="capture-note" id="captureNote">FPS / Frametime: ETW PresentMon · Потоки: Win32 API · GPU: NVML / WMI · Интервал записи 100 мс</div>
     </main>
-    <footer>
-      <span>Witcher Profiler 0.1.0</span>
-      <span id="footerNote">Локальная запись · 100 мс · ETW / Win32 / NVML / WMI</span>
-    </footer>
   </div>
   <script src="./app.js"></script>
 </body>
