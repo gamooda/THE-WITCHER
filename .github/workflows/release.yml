@@ -37,11 +37,11 @@ jobs:
       - name: Prepare portable ZIP
         shell: pwsh
         run: |
-          $exe = "src-tauri/target/release/WitcherProfiler.exe"
-          if (!(Test-Path $exe)) { throw "WitcherProfiler.exe was not produced" }
+          $exe = Get-ChildItem -Path "src-tauri/target/release" -Filter "*.exe" -File | Where-Object { $_.Name -match "^(WitcherProfiler|witcher-profiler)\.exe$" } | Select-Object -First 1
+          if (-not $exe) { throw "Witcher Profiler executable was not produced" }
           $stage = "portable/WitcherProfiler"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item $exe "$stage/WitcherProfiler.exe" -Force
+          Copy-Item $exe.FullName "$stage/WitcherProfiler.exe" -Force
           Copy-Item "src-tauri/PresentMon.exe" "$stage/PresentMon.exe" -Force
           Copy-Item "src-tauri/PresentMon-LICENSE.txt" "$stage/PresentMon-LICENSE.txt" -Force
           Copy-Item "README.md" "$stage/README.txt" -Force

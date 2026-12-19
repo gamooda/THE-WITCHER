@@ -548,7 +548,7 @@ fn consume_presentmon(
     if file.read_to_string(&mut chunk).is_err() || chunk.is_empty() {
         return Vec::new();
     }
-    *offset = *offset.saturating_add(chunk.len() as u64);
+    *offset = (*offset).saturating_add(chunk.len() as u64);
     let mut input = std::mem::take(pending);
     input.push_str(&chunk);
     let mut new_frames = Vec::new();
