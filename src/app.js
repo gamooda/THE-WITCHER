@@ -211,12 +211,17 @@ function summarizeSamples(samples) {
 
 function receiveOptimizationMarker(index) {
   state.optimizationMarker = Number(index);
+  finalizeOptimizationMarker();
+  drawCharts();
+}
+
+function finalizeOptimizationMarker() {
+  if (state.optimizationMarker === null || state.beforeSummary || state.sampleCount < state.optimizationMarker) return;
   const split = Math.max(0, Math.min(state.samples.length, state.optimizationMarker));
   state.beforeSummary = summarizeSamples(state.samples.slice(0, split));
   state.afterAccumulator = makeAccumulator();
   for (const sample of state.samples.slice(split)) addAfterSample(sample);
   renderCompare();
-  drawCharts();
 }
 
 function renderCompare() {
@@ -274,11 +279,10 @@ function updateMetrics(m) {
   if (m.telemetryNote) el("captureNote").textContent = m.telemetryNote;
   state.stutters = m.stutterCount;
   state.samples.push(m);
-  if (state.optimizationMarker !== null && state.sampleCount > state.optimizationMarker) addAfterSample(m);
-  state.samples = state.samples.slice(-360);
-  if (state.optimizationMarker !== null && state.beforeSummary) {
-    const acc = state.afterAccumulator;
-    if (acc && state.sampleCount > state.optimizationMarker && acc.count === 0) addAfterSample(m);
+  if (state.optimizationMarker !== null && !state.beforeSummary) {
+    finalizeOptimizationMarker();
+  } else if (state.optimizationMarker !== null && state.sampleCount > state.optimizationMarker) {
+    addAfterSample(m);
   }
   renderCompare();
   renderLiveVerdict(m);
