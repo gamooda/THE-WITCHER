@@ -60,6 +60,7 @@ struct OptimizationProfile {
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OptimizationResult {
     pub message: String,
     pub allowed_cores: String,
@@ -68,6 +69,7 @@ pub struct OptimizationResult {
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OptimizationState {
     pub active: bool,
     pub profile_exists: bool,
@@ -517,7 +519,7 @@ pub fn apply_thread_scheduling(pid: u32, top_thread_id: u32) -> Result<(), Strin
     Ok(())
 }
 
-pub fn optimization_state(_pid: u32, exe_path: &str, active: bool) -> OptimizationState {
+pub fn optimization_state(pid: u32, exe_path: &str, active: bool) -> OptimizationState {
     let profile = profile_path().unwrap_or_else(|_| PathBuf::from("custom_profile.json"));
     let exists = profile.exists();
     let matches = if exists {
