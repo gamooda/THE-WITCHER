@@ -1,5 +1,5 @@
 use chrono::Local;
-use csv::{Writer, WriterBuilder};
+use csv::WriterBuilder;
 use goblin::Object;
 use nvml_wrapper::enum_wrappers::device::Clock;
 use nvml_wrapper::enums::device::UsedGpuMemory;
@@ -804,7 +804,7 @@ pub fn run_session(
     let mut pm_readers = Vec::new();
     let mut pm_header: Option<Vec<String>> = None;
     let mut pm_stderr = VecDeque::new();
-    let mut telemetry_note = privilege_note.map(|note| format!("ETW/PresentMon; {}", note)).unwrap_or_else(|| "Подготовка ETW/PresentMon".to_string());
+    let mut telemetry_note: String;
     if let Some(exe) = presentmon_exe.as_ref().filter(|path| path.exists()) {
         let child = Command::new(exe)
             .arg("--process_id").arg(pid.to_string())
@@ -844,14 +844,17 @@ pub fn run_session(
                     }));
                 }
                 presentmon = Some(child);
-                telemetry_note = "PresentMon запущен: ETW capture, CSV из stdout.".to_string();
+                telemetry_note = match privilege_note.as_deref() {
+                    Some(note) => format!("PresentMon запущен: ETW capture, CSV из stdout; {}", note),
+                    None => "PresentMon запущен: ETW capture, CSV из stdout.".to_string(),
+                };
             }
             Err(error) => {
-                telemetry_note = format!("Не удалось запустить PresentMon.exe: {}; код ОС: {}", error, error.raw_os_error().map(|code| code.to_string()).unwrap_or_else(|| "н/д".to_string()));
+                telemetry_note = format!("Не удалось запустить PresentMon.exe: {}; код ОС: {}; {}", error, error.raw_os_error().map(|code| code.to_string()).unwrap_or_else(|| "н/д".to_string()), privilege_note.as_deref().unwrap_or("SeDebugPrivilege доступен"));
             }
         }
     } else {
-        telemetry_note = format!("PresentMon.exe не найден рядом с профайлером: {}", presentmon_exe.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| "путь приложения недоступен".to_string()));
+        telemetry_note = format!("PresentMon.exe не найден рядом с профайлером: {}; {}", presentmon_exe.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| "путь приложения недоступен".to_string()), privilege_note.as_deref().unwrap_or("SeDebugPrivilege доступен"));
     }
     let file = match File::create(&metrics_path) {
         Ok(file) => file,

@@ -1,12 +1,20 @@
-use embed_manifest::{embed_manifest, manifest::ExecutionLevel, new_manifest};
-
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_manifest(
-            new_manifest("com.gamooda.witcherprofiler")
-                .requested_execution_level(ExecutionLevel::RequireAdministrator),
-        )
-        .expect("Не удалось встроить manifest с правами администратора");
+        let manifest = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+<security>
+<requestedPrivileges>
+<requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+</requestedPrivileges>
+</security>
+</trustInfo>
+</assembly>"#;
+        let attributes = tauri_build::Attributes::new().windows_attributes(
+            tauri_build::WindowsAttributes::new().app_manifest(manifest)
+        );
+        tauri_build::try_build(attributes)
+            .expect("Не удалось встроить manifest с правами администратора");
+    } else {
+        tauri_build::build();
     }
-    tauri_build::build()
 }

@@ -517,7 +517,7 @@ pub fn apply_thread_scheduling(pid: u32, top_thread_id: u32) -> Result<(), Strin
     Ok(())
 }
 
-pub fn optimization_state(pid: u32, exe_path: &str, active: bool) -> OptimizationState {
+pub fn optimization_state(_pid: u32, exe_path: &str, active: bool) -> OptimizationState {
     let profile = profile_path().unwrap_or_else(|_| PathBuf::from("custom_profile.json"));
     let exists = profile.exists();
     let matches = if exists {

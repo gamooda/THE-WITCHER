@@ -52,7 +52,7 @@ fn start_recording(app: tauri::AppHandle, state: State<'_, AppState>, pid: u32) 
     if active.is_some() {
         return Err("Запись уже выполняется".to_string());
     }
-    let info = inspect_process(pid)?;
+    inspect_process(pid)?;
     let optimized = *state.optimized_pid.lock().map_err(|e| e.to_string())? == Some(pid);
     let stop = Arc::new(AtomicBool::new(false));
     let result = Arc::new(Mutex::new(None));
