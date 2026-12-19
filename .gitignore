@@ -1,0 +1,7 @@
+node_modules/
+src-tauri/target/
+src-tauri/PresentMon.exe
+src-tauri/PresentMon-LICENSE.txt
+logs/
+portable/
+WitcherProfiler.zip
