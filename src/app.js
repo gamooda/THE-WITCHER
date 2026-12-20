@@ -293,6 +293,16 @@ function traceSmooth(ctx, points) {
   }
 }
 
+function chartSampleX(sample, index, samples, pad, innerW) {
+  const first = Number(samples[0]?.elapsedMs);
+  const last = Number(samples[samples.length - 1]?.elapsedMs);
+  const current = Number(sample?.elapsedMs);
+  if (Number.isFinite(first) && Number.isFinite(last) && Number.isFinite(current) && last > first) {
+    return pad + innerW * Math.max(0, Math.min(1, (current - first) / (last - first)));
+  }
+  return pad + innerW * (index / Math.max(1, samples.length - 1));
+}
+
 function drawLine(ctx, samples, key, maxValue, color, pad, innerW, innerH) {
   const segments = [];
   let points = [];
@@ -308,7 +318,7 @@ function drawLine(ctx, samples, key, maxValue, color, pad, innerW, innerH) {
     }
     const value = Number(raw);
     ema = ema === null ? value : alpha * value + (1 - alpha) * ema;
-    const x = pad + innerW * (index / Math.max(1, samples.length - 1));
+    const x = chartSampleX(sample, index, samples, pad, innerW);
     const y = pad + innerH * (1 - Math.max(0, Math.min(ema / maxValue, 1)));
     points.push({ x, y });
   });
@@ -362,7 +372,7 @@ function drawMarker(ctx, marker, count, pad, innerW, innerH) {
 
 function drawTooltip(ctx, chartId, sample, index, width, height, pad, innerW, innerH) {
   if (!sample) return;
-  const x = pad + innerW * index / Math.max(1, state.samples.length - 1);
+  const x = chartSampleX(sample, index, state.samples, pad, innerW);
   ctx.beginPath();
   ctx.strokeStyle = "rgba(225,235,247,.35)";
   ctx.lineWidth = 1;

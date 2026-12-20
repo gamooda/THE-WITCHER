@@ -68,6 +68,7 @@ pub struct StaticInfo {
 #[serde(rename_all = "camelCase")]
 pub struct LiveMetrics {
     pub timestamp: String,
+    pub elapsed_ms: f64,
     pub process_id: u32,
     pub fps: Option<f64>,
     pub average_fps: Option<f64>,
@@ -157,6 +158,7 @@ enum PresentMonMessage {
 }
 
 struct PresentMonFrame {
+    relative_time_ms: Option<f64>,
     frametime_ms: Option<f64>,
     present_mode: Option<String>,
     display_interval_ms: Option<f64>,
@@ -625,6 +627,7 @@ fn parse_presentmon_line(
     line: &str,
     header: &mut Option<Vec<String>>,
     previous_time: &mut Option<f64>,
+    first_row_time_ms: &mut Option<f64>,
 ) -> Option<PresentMonFrame> {
     let normalized_line = line.trim_start_matches('\u{feff}').trim_start();
     let mut reader = csv::ReaderBuilder::new()
@@ -661,6 +664,7 @@ fn parse_presentmon_line(
     if is_header {
         *header = Some(normalized);
         *previous_time = None;
+        *first_row_time_ms = None;
         return None;
     }
 
@@ -701,6 +705,12 @@ fn parse_presentmon_line(
         Some(time_in_seconds)
     });
 
+    let relative_time_ms = current_time_seconds.map(|time| {
+        let row_time_ms = time * 1000.0;
+        let first_time_ms = first_row_time_ms.get_or_insert(row_time_ms);
+        (row_time_ms - *first_time_ms).max(0.0)
+    });
+
     let present_mode = find_column(&["PresentMode"])
         .and_then(|index| values.get(index))
         .map(|value| value.trim().to_string())
@@ -732,6 +742,7 @@ fn parse_presentmon_line(
     }
 
     Some(PresentMonFrame {
+        relative_time_ms,
         frametime_ms: resolved_frametime,
         present_mode,
         display_interval_ms,
@@ -753,6 +764,7 @@ struct PresentMonCsvReader {
     pending: String,
     header: Option<Vec<String>>,
     previous_time: Option<f64>,
+    first_row_time_ms: Option<f64>,
 }
 
 impl PresentMonCsvReader {
@@ -763,6 +775,7 @@ impl PresentMonCsvReader {
             pending: String::new(),
             header: None,
             previous_time: None,
+            first_row_time_ms: None,
         }
     }
 
@@ -787,6 +800,7 @@ impl PresentMonCsvReader {
                 trailing.trim_end_matches(['\r', '\n']),
                 &mut self.header,
                 &mut self.previous_time,
+                &mut self.first_row_time_ms,
             ) {
                 frames.push(frame);
             }
@@ -803,6 +817,7 @@ impl PresentMonCsvReader {
                 line.trim_end_matches('\r'),
                 &mut self.header,
                 &mut self.previous_time,
+                &mut self.first_row_time_ms,
             ) {
                 frames.push(frame);
             }
@@ -1415,7 +1430,7 @@ pub fn run_session(
     };
     let mut csv = WriterBuilder::new().has_headers(false).from_writer(file);
     if let Err(error) = csv.write_record([
-        "timestamp", "processId", "fps", "averageFps", "low1Fps", "frametimeMs", "presentMode", "displayIntervalMs",
+        "timestamp", "elapsedMs", "processId", "fps", "averageFps", "low1Fps", "frametimeMs", "presentMode", "displayIntervalMs",
         "cpuTotalPercent", "processCpuPercent", "maxCorePercent", "topThreadId",
         "topThreadCpuPercent", "workingSetMb", "privateBytesMb", "gpuPercent",
         "gpuVramMb", "processGpuVramMb", "gpuClockMhz", "diskReadMbS", "diskWriteMbS",
@@ -1445,6 +1460,10 @@ pub fn run_session(
     let mut previous_thread_time = Instant::now();
     let mut presentmon_exited = false;
     let mut last_thread_scheduling = Instant::now() - Duration::from_secs(2);
+    let mut last_presentmon_poll = Instant::now() - Duration::from_millis(500);
+    let mut latest_presentmon_time_ms: Option<f64> = None;
+    let mut last_presentmon_time_update: Option<Instant> = None;
+    let recording_started_at = Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) { break; }
         let tick = Instant::now();
@@ -1514,54 +1533,62 @@ pub fn run_session(
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
         }
-        let new_frames = presentmon_csv.read_available();
-        for presentmon_frame in new_frames {
-            if let Some(mode) = presentmon_frame.present_mode {
-                latest_present_mode = Some(mode);
-            }
-            if let Some(interval) = presentmon_frame.display_interval_ms {
-                latest_display_interval_ms = Some(interval);
-            }
-            let Some(frame) = presentmon_frame.frametime_ms else { continue; };
-            aggregate.frames += 1;
-            frames.push_back(frame);
-            while frames.len() > 1000 { frames.pop_front(); }
-            let baseline = median(&previous_frames).unwrap_or(10.0);
-            if frame > 20.0 || frame > baseline * 2.0 {
-                let allowed = last_stutter.map(|time| time.elapsed() >= Duration::from_millis(700)).unwrap_or(true);
-                if allowed {
-                    let time = Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-                    let fps = 1000.0 / frame;
-                    let mut reasons = Vec::new();
-                    if frame > 20.0 { reasons.push("frametime выше 20 мс".to_string()); }
-                    if frame > baseline * 2.0 { reasons.push(format!("скачок относительно медианы {:.2} мс", baseline)); }
-                    if max_core >= 90.0 { reasons.push("в момент события загружено логическое ядро системы".to_string()); }
-                    if top_thread_cpu.map(|value| value >= 90.0).unwrap_or(false) { reasons.push("перегружен поток игры".to_string()); }
-                    if gpu.utilization.map(|value| value >= 90.0).unwrap_or(false) { reasons.push("высокая загрузка GPU".to_string()); }
-                    if read_rate.map(|value| value >= 8.0).unwrap_or(false) || write_rate.map(|value| value >= 8.0).unwrap_or(false) { reasons.push("активность диска".to_string()); }
-                    if page_rate.map(|value| value >= 300.0).unwrap_or(false) { reasons.push("рост Page Faults/sec".to_string()); }
-                    if reasons.is_empty() { reasons.push("причина не определена по доступным счётчикам".to_string()); }
-                    stutters.push(StutterEvent {
-                        timestamp: time,
-                        sample_index: session_samples.len(),
-                        fps,
-                        frametime_ms: frame,
-                        cpu_total_percent: cpu_total,
-                        max_core_percent: max_core,
-                        gpu_percent: gpu.utilization,
-                        working_set_mb: working_set,
-                        disk_read_mb_s: read_rate,
-                        disk_write_mb_s: write_rate,
-                        page_faults_sec: page_rate,
-                        top_thread_id,
-                        top_thread_cpu_percent: top_thread_cpu,
-                        reason: reasons.join(", "),
-                    });
-                    last_stutter = Some(Instant::now());
+        if last_presentmon_poll.elapsed() >= Duration::from_millis(500) {
+            let poll_time = Instant::now();
+            let new_frames = presentmon_csv.read_available();
+            for presentmon_frame in new_frames {
+                if let Some(relative_time) = presentmon_frame.relative_time_ms {
+                    latest_presentmon_time_ms = Some(relative_time);
+                    last_presentmon_time_update = Some(poll_time);
                 }
+                if let Some(mode) = presentmon_frame.present_mode {
+                    latest_present_mode = Some(mode);
+                }
+                if let Some(interval) = presentmon_frame.display_interval_ms {
+                    latest_display_interval_ms = Some(interval);
+                }
+                let Some(frame) = presentmon_frame.frametime_ms else { continue; };
+                aggregate.frames += 1;
+                frames.push_back(frame);
+                while frames.len() > 1000 { frames.pop_front(); }
+                let baseline = median(&previous_frames).unwrap_or(10.0);
+                if frame > 20.0 || frame > baseline * 2.0 {
+                    let allowed = last_stutter.map(|time| time.elapsed() >= Duration::from_millis(700)).unwrap_or(true);
+                    if allowed {
+                        let time = Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+                        let fps = 1000.0 / frame;
+                        let mut reasons = Vec::new();
+                        if frame > 20.0 { reasons.push("frametime выше 20 мс".to_string()); }
+                        if frame > baseline * 2.0 { reasons.push(format!("скачок относительно медианы {:.2} мс", baseline)); }
+                        if max_core >= 90.0 { reasons.push("в момент события загружено логическое ядро системы".to_string()); }
+                        if top_thread_cpu.map(|value| value >= 90.0).unwrap_or(false) { reasons.push("перегружен поток игры".to_string()); }
+                        if gpu.utilization.map(|value| value >= 90.0).unwrap_or(false) { reasons.push("высокая загрузка GPU".to_string()); }
+                        if read_rate.map(|value| value >= 8.0).unwrap_or(false) || write_rate.map(|value| value >= 8.0).unwrap_or(false) { reasons.push("активность диска".to_string()); }
+                        if page_rate.map(|value| value >= 300.0).unwrap_or(false) { reasons.push("рост Page Faults/sec".to_string()); }
+                        if reasons.is_empty() { reasons.push("причина не определена по доступным счётчикам".to_string()); }
+                        stutters.push(StutterEvent {
+                            timestamp: time,
+                            sample_index: session_samples.len(),
+                            fps,
+                            frametime_ms: frame,
+                            cpu_total_percent: cpu_total,
+                            max_core_percent: max_core,
+                            gpu_percent: gpu.utilization,
+                            working_set_mb: working_set,
+                            disk_read_mb_s: read_rate,
+                            disk_write_mb_s: write_rate,
+                            page_faults_sec: page_rate,
+                            top_thread_id,
+                            top_thread_cpu_percent: top_thread_cpu,
+                            reason: reasons.join(", "),
+                        });
+                        last_stutter = Some(Instant::now());
+                    }
+                }
+                previous_frames.push_back(frame);
+                while previous_frames.len() > 120 { previous_frames.pop_front(); }
             }
-            previous_frames.push_back(frame);
-            while previous_frames.len() > 120 { previous_frames.pop_front(); }
+            last_presentmon_poll = poll_time;
         }
         if !presentmon_exited {
             if let Some(child) = presentmon.as_mut() {
@@ -1582,8 +1609,12 @@ pub fn run_session(
         }
         let (fps, average_fps, low_1_fps) = frame_summary(&frames);
         let frametime = frames.back().copied();
+        let elapsed_ms = latest_presentmon_time_ms
+            .map(|value| value + last_presentmon_time_update.map(|time| time.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0))
+            .unwrap_or_else(|| recording_started_at.elapsed().as_secs_f64() * 1000.0);
         let live = LiveMetrics {
             timestamp: Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+            elapsed_ms,
             process_id: pid,
             fps,
             average_fps,
@@ -1623,6 +1654,10 @@ pub fn run_session(
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
             for presentmon_frame in presentmon_csv.read_available() {
+                if let Some(relative_time) = presentmon_frame.relative_time_ms {
+                    latest_presentmon_time_ms = Some(relative_time);
+                    last_presentmon_time_update = Some(Instant::now());
+                }
                 if let Some(mode) = presentmon_frame.present_mode {
                     latest_present_mode = Some(mode);
                 }
@@ -1675,6 +1710,10 @@ pub fn run_session(
         }
     }
     for presentmon_frame in presentmon_csv.finish() {
+                if let Some(relative_time) = presentmon_frame.relative_time_ms {
+                    latest_presentmon_time_ms = Some(relative_time);
+                    last_presentmon_time_update = Some(Instant::now());
+                }
         if let Some(mode) = presentmon_frame.present_mode {
             latest_present_mode = Some(mode);
         }
@@ -1777,37 +1816,78 @@ mod tests {
     fn parses_presentmon_261_bom_whitespace_and_pascal_case_columns() {
         let mut header = None;
         let mut previous_time = None;
+        let mut first_row_time_ms = None;
         let parsed = parse_presentmon_line(
             "\u{feff} Application, ProcessID, PresentMode, MsBetweenPresents, MsBetweenDisplayChange, MsGPUBusy, MsCPUBusy, TimeInMs",
             &mut header,
             &mut previous_time,
+            &mut first_row_time_ms,
         );
         assert!(parsed.is_none());
         let row = parse_presentmon_line(
-            "witcher.exe,123,Hardware: Independent Flip,16.67,33.33,2.1,4.0,1000.0",
+            "witcher.exe,123,Hardware: Independent Flip,16.67,33.33,2.1,4.0,5339.34",
             &mut header,
             &mut previous_time,
+            &mut first_row_time_ms,
         ).unwrap();
         assert!((row.frametime_ms.unwrap() - 16.67).abs() < 0.001);
         assert_eq!(row.present_mode.as_deref(), Some("Hardware: Independent Flip"));
         assert!((row.display_interval_ms.unwrap() - 33.33).abs() < 0.001);
+        assert_eq!(row.relative_time_ms, Some(0.0));
+    }
+
+    #[test]
+    fn normalizes_time_in_ms_to_first_valid_frame() {
+        let mut header = None;
+        let mut previous_time = None;
+        let mut first_row_time_ms = None;
+        parse_presentmon_line(
+            "Application,ProcessID,Dropped,TimeInMs,MsBetweenPresents",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        );
+        assert!(parse_presentmon_line(
+            "witcher.exe,123,1,5000.0,16.67",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        ).is_none());
+        let first = parse_presentmon_line(
+            "witcher.exe,123,0,5339.34,16.67",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        ).unwrap();
+        let second = parse_presentmon_line(
+            "witcher.exe,123,0,5355.99,16.65",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        ).unwrap();
+        assert_eq!(first.relative_time_ms, Some(0.0));
+        assert!((second.relative_time_ms.unwrap() - 16.65).abs() < 0.001);
     }
 
     #[test]
     fn frametime_comes_from_ms_between_presents_for_composed_copy() {
         let mut header = None;
         let mut previous_time = None;
+        let mut first_row_time_ms = None;
         parse_presentmon_line(
             "\u{feff}Application,ProcessID,PresentMode,MsBetweenPresents,MsBetweenDisplayChange,TimeInMs",
             &mut header,
             &mut previous_time,
+            &mut first_row_time_ms,
         );
         let row = parse_presentmon_line(
             "witcher.exe,123,Composed: Copy,16.67,33.33,1000.0",
             &mut header,
             &mut previous_time,
+            &mut first_row_time_ms,
         ).unwrap();
         assert!((row.frametime_ms.unwrap() - 16.67).abs() < 0.001);
+        assert_eq!(row.relative_time_ms, Some(0.0));
         assert!(is_dwm_composed_30fps(row.present_mode.as_deref(), row.display_interval_ms));
     }
 
@@ -1815,28 +1895,80 @@ mod tests {
     fn normalizes_time_in_ms_to_seconds_for_fallback() {
         let mut header = None;
         let mut previous_time = None;
-        parse_presentmon_line("Application,TimeInMs", &mut header, &mut previous_time);
-        let first = parse_presentmon_line("witcher.exe,1000.0", &mut header, &mut previous_time).unwrap();
+        let mut first_row_time_ms = None;
+        parse_presentmon_line(
+            "Application,TimeInMs",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        );
+        let first = parse_presentmon_line(
+            "witcher.exe,1000.0",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        ).unwrap();
         assert!(first.frametime_ms.is_none());
-        let second = parse_presentmon_line("witcher.exe,1016.67", &mut header, &mut previous_time).unwrap();
+        assert_eq!(first.relative_time_ms, Some(0.0));
+        let second = parse_presentmon_line(
+            "witcher.exe,1016.67",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        ).unwrap();
         assert!((second.frametime_ms.unwrap() - 16.67).abs() < 0.001);
+        assert!((second.relative_time_ms.unwrap() - 16.67).abs() < 0.001);
     }
 
     #[test]
     fn supports_time_in_seconds_and_cpu_start_time_in_ms() {
         let mut header = None;
         let mut previous_time = None;
-        parse_presentmon_line("Application,TimeInSeconds", &mut header, &mut previous_time);
-        parse_presentmon_line("witcher.exe,2.0", &mut header, &mut previous_time);
-        let seconds = parse_presentmon_line("witcher.exe,2.01667", &mut header, &mut previous_time).unwrap();
+        let mut first_row_time_ms = None;
+        parse_presentmon_line(
+            "Application,TimeInSeconds",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        );
+        parse_presentmon_line(
+            "witcher.exe,2.0",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        );
+        let seconds = parse_presentmon_line(
+            "witcher.exe,2.01667",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        ).unwrap();
         assert!((seconds.frametime_ms.unwrap() - 16.67).abs() < 0.001);
+        assert!((seconds.relative_time_ms.unwrap() - 16.67).abs() < 0.001);
 
         let mut header = None;
         let mut previous_time = None;
-        parse_presentmon_line("Application,CPUStartTimeInMs", &mut header, &mut previous_time);
-        parse_presentmon_line("witcher.exe,1000.0", &mut header, &mut previous_time);
-        let cpu_start = parse_presentmon_line("witcher.exe,1016.67", &mut header, &mut previous_time).unwrap();
+        let mut first_row_time_ms = None;
+        parse_presentmon_line(
+            "Application,CPUStartTimeInMs",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        );
+        parse_presentmon_line(
+            "witcher.exe,1000.0",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        );
+        let cpu_start = parse_presentmon_line(
+            "witcher.exe,1016.67",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        ).unwrap();
         assert!((cpu_start.frametime_ms.unwrap() - 16.67).abs() < 0.001);
+        assert!((cpu_start.relative_time_ms.unwrap() - 16.67).abs() < 0.001);
     }
 
     #[test]
