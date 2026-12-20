@@ -1415,7 +1415,7 @@ pub fn run_session(
     };
     let mut csv = WriterBuilder::new().has_headers(false).from_writer(file);
     if let Err(error) = csv.write_record([
-        "timestamp", "processId", "fps", "averageFps", "low1Fps", "frametimeMs",
+        "timestamp", "processId", "fps", "averageFps", "low1Fps", "frametimeMs", "presentMode", "displayIntervalMs",
         "cpuTotalPercent", "processCpuPercent", "maxCorePercent", "topThreadId",
         "topThreadCpuPercent", "workingSetMb", "privateBytesMb", "gpuPercent",
         "gpuVramMb", "processGpuVramMb", "gpuClockMhz", "diskReadMbS", "diskWriteMbS",
