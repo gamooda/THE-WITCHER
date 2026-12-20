@@ -268,6 +268,12 @@ function renderLiveVerdict(m) {
     verdict = "Одно из логических ядер системы перегружено. Проверьте главный поток игры и фоновые процессы.";
   }
   if (state.optimizationMarker !== null) verdict += " Сравнение ДО/ПОСЛЕ оптимизации активно.";
+  const presentMode = m.presentMode || "н/д";
+  const displayInterval = m.displayIntervalMs;
+  verdict += "\nPresentMode: " + presentMode + " · MsBetweenDisplayChange: " + format(displayInterval, 2) + " мс.";
+  if (String(presentMode).toLowerCase().includes("composed: copy") && Number.isFinite(Number(displayInterval)) && Number(displayInterval) >= 30 && Number(displayInterval) <= 36.7) {
+    verdict += "\nПРЕДУПРЕЖДЕНИЕ: игра выводится в оконном режиме через композитор DWM; интервал около 33,3 мс указывает на жёсткое ограничение около 30 FPS.";
+  }
   el("analysisText").textContent = verdict;
 }
 

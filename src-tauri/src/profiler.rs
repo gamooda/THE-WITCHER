@@ -73,6 +73,8 @@ pub struct LiveMetrics {
     pub average_fps: Option<f64>,
     pub low_1_fps: Option<f64>,
     pub frametime_ms: Option<f64>,
+    pub present_mode: Option<String>,
+    pub display_interval_ms: Option<f64>,
     pub cpu_total_percent: f64,
     pub process_cpu_percent: f64,
     pub max_core_percent: f64,
@@ -152,6 +154,12 @@ struct NativeSample {
 enum PresentMonMessage {
     Output(String),
     Error(String),
+}
+
+struct PresentMonFrame {
+    frametime_ms: Option<f64>,
+    present_mode: Option<String>,
+    display_interval_ms: Option<f64>,
 }
 
 struct GpuSample {
@@ -610,24 +618,26 @@ fn gpu_sample(nvml: Option<&Nvml>, wmi: Option<&WMIConnection>, pid: u32) -> Gpu
 }
 
 fn normalize_presentmon_header(value: &str) -> String {
-    value.trim().trim_start_matches('\u{feff}').trim().to_lowercase()
+    value.trim_start_matches('\u{feff}').trim().trim_start_matches('\u{feff}').trim().to_lowercase()
 }
 
 fn parse_presentmon_line(
     line: &str,
     header: &mut Option<Vec<String>>,
     previous_time: &mut Option<f64>,
-) -> Option<f64> {
-    let normalized_line = line.trim_start_matches('\u{feff}');
+) -> Option<PresentMonFrame> {
+    let normalized_line = line.trim_start_matches('\u{feff}').trim_start();
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .from_reader(normalized_line.as_bytes());
     let record = reader.records().next()?.ok()?;
     let values: Vec<String> = record.iter()
-        .map(|value| value.trim().trim_start_matches('\u{feff}').to_string())
+        .map(|value| value.trim().trim_start_matches('\u{feff}').trim().to_string())
         .collect();
-    let normalized: Vec<String> = values.iter().map(|value| normalize_presentmon_header(value)).collect();
+    let normalized: Vec<String> = values.iter()
+        .map(|value| normalize_presentmon_header(value))
+        .collect();
 
     let is_header = normalized.iter().any(|value| {
         matches!(
@@ -671,51 +681,70 @@ fn parse_presentmon_line(
     }
 
     let time_index = find_column(&[
-        "TimeInSeconds",
         "TimeInMs",
-        "CPUStartTime",
+        "TimeInSeconds",
         "CPUStartTimeInMs",
         "CPUStartTimeInSeconds",
+        "CPUStartTime",
     ]);
-    let current_time = time_index
-        .and_then(|index| values.get(index))
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite());
+    let current_time_seconds = time_index.and_then(|index| {
+        let raw_time = values.get(index)?.parse::<f64>().ok()?;
+        if !raw_time.is_finite() {
+            return None;
+        }
+        let column = headers.get(index).map(String::as_str).unwrap_or("");
+        let time_in_seconds = if matches!(column, "timeinms" | "cpustarttimeinms" | "cpustarttime") {
+            raw_time / 1000.0
+        } else {
+            raw_time
+        };
+        Some(time_in_seconds)
+    });
 
     let present_mode = find_column(&["PresentMode"])
         .and_then(|index| values.get(index))
-        .map(|value| value.to_lowercase())
-        .unwrap_or_default();
-    let frame_columns: &[&str] = if present_mode.contains("gdi") {
-        &["MsBetweenDisplayChange", "MsBetweenPresents", "FrameTime", "MsBetweenAppStart"]
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let display_interval_ms = find_column(&["MsBetweenDisplayChange"])
+        .and_then(|index| values.get(index))
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0 && *value < 10000.0);
+    let frametime_ms = find_column(&["MsBetweenPresents"])
+        .and_then(|index| values.get(index))
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0 && *value < 10000.0);
+
+    let resolved_frametime = if let Some(frame) = frametime_ms {
+        if let Some(time) = current_time_seconds {
+            *previous_time = Some(time);
+        }
+        Some(frame)
+    } else if let Some(time) = current_time_seconds {
+        let frame = previous_time.map(|previous| (time - previous) * 1000.0);
+        *previous_time = Some(time);
+        frame.filter(|value| value.is_finite() && *value > 0.0 && *value < 10000.0)
     } else {
-        &["MsBetweenPresents", "MsBetweenDisplayChange", "FrameTime", "MsBetweenAppStart"]
+        None
     };
 
-    for name in frame_columns {
-        if let Some(index) = find_column(&[*name]) {
-            if let Some(frame) = values.get(index).and_then(|value| value.parse::<f64>().ok()) {
-                if frame.is_finite() && frame > 0.0 && frame < 10000.0 {
-                    if let Some(time) = current_time {
-                        *previous_time = Some(time);
-                    }
-                    return Some(frame);
-                }
-            }
-        }
+    if resolved_frametime.is_none() && present_mode.is_none() && display_interval_ms.is_none() && current_time_seconds.is_none() {
+        return None;
     }
 
-    let time = current_time?;
-    let index = time_index?;
-    let name = &headers[index];
-    let scale = if name == "timeinseconds" || name == "cpustarttimeinseconds" {
-        1000.0
-    } else {
-        1.0
-    };
-    let frame = previous_time.map(|previous| (time - previous) * scale);
-    *previous_time = Some(time);
-    frame.filter(|value| value.is_finite() && *value > 0.0 && *value < 10000.0)
+    Some(PresentMonFrame {
+        frametime_ms: resolved_frametime,
+        present_mode,
+        display_interval_ms,
+    })
+}
+
+fn is_dwm_composed_30fps(present_mode: Option<&str>, display_interval_ms: Option<f64>) -> bool {
+    present_mode
+        .map(|value| value.to_ascii_lowercase().contains("composed: copy"))
+        .unwrap_or(false)
+        && display_interval_ms
+            .map(|value| (30.0..=36.7).contains(&value))
+            .unwrap_or(false)
 }
 
 struct PresentMonCsvReader {
@@ -737,7 +766,7 @@ impl PresentMonCsvReader {
         }
     }
 
-    fn read_available(&mut self) -> Vec<f64> {
+    fn read_available(&mut self) -> Vec<PresentMonFrame> {
         if let Ok(mut file) = File::open(&self.path) {
             if file.seek(SeekFrom::Start(self.offset)).is_ok() {
                 let mut chunk = String::new();
@@ -750,7 +779,7 @@ impl PresentMonCsvReader {
         self.take_complete_lines()
     }
 
-    fn finish(&mut self) -> Vec<f64> {
+    fn finish(&mut self) -> Vec<PresentMonFrame> {
         let mut frames = self.read_available();
         let trailing = std::mem::take(&mut self.pending);
         if !trailing.trim().is_empty() {
@@ -765,7 +794,7 @@ impl PresentMonCsvReader {
         frames
     }
 
-    fn take_complete_lines(&mut self) -> Vec<f64> {
+    fn take_complete_lines(&mut self) -> Vec<PresentMonFrame> {
         let mut frames = Vec::new();
         while let Some(position) = self.pending.find('\n') {
             let line = self.pending[..position].to_string();
@@ -969,7 +998,13 @@ fn median(values: &VecDeque<f64>) -> Option<f64> {
     Some(sorted[sorted.len() / 2])
 }
 
-fn build_analysis(info: &StaticInfo, aggregate: &Aggregate, stutters: &[StutterEvent]) -> String {
+fn build_analysis(
+    info: &StaticInfo,
+    aggregate: &Aggregate,
+    stutters: &[StutterEvent],
+    present_mode: Option<&str>,
+    display_interval_ms: Option<f64>,
+) -> String {
     let average_gpu = aggregate.average_gpu();
     let high_single_core = aggregate.top_thread_cpu_peak.map(|value| value >= 90.0).unwrap_or(false)
         && average_gpu.map(|value| value < 85.0).unwrap_or(true);
@@ -1012,6 +1047,14 @@ fn build_analysis(info: &StaticInfo, aggregate: &Aggregate, stutters: &[StutterE
         }
     } else {
         findings.push(format!("Зарегистрировано статтеров: {}.", stutters.len()));
+    }
+    findings.push(format!(
+        "PresentMode: {} | MsBetweenDisplayChange: {} ms.",
+        present_mode.unwrap_or("н/д"),
+        display_interval_ms.map(|value| format!("{:.2}", value)).unwrap_or_else(|| "н/д".to_string())
+    ));
+    if is_dwm_composed_30fps(present_mode, display_interval_ms) {
+        findings.push("ПРЕДУПРЕЖДЕНИЕ: Composed: Copy и MsBetweenDisplayChange около 33,3 мс указывают на оконный вывод через композитор DWM с жёстким ограничением около 30 FPS. Проверьте полноэкранный режим, V-Sync и частоту обновления дисплея.".to_string());
     }
     findings.join("\n")
 }
@@ -1113,6 +1156,8 @@ fn format_report(
     note: &str,
     pm_diagnostics: &str,
     gpu_name: Option<&str>,
+    present_mode: Option<&str>,
+    display_interval_ms: Option<f64>,
     optimization_was_active: bool,
     started: &str,
     ended: &str,
@@ -1126,7 +1171,12 @@ fn format_report(
     report.push_str(&format!("GPU: {}\nАрхитектура: {} | LAA: {} | Адресный лимит: {}\n", gpu_name.unwrap_or("н/д"), info.architecture, info.large_address_aware.map(|value| if value { "Включён" } else { "Выключен" }).unwrap_or("н/д"), info.address_space_limit));
     report.push_str(&format!("Приоритет: {} | Affinity: {}\n", info.priority, info.affinity));
     report.push_str(&format!("Точек телеметрии: {} | Кадров PresentMon: {} | Статтеров: {}\n", aggregate.samples, aggregate.frames, stutters.len()));
-    report.push_str(&format!("PresentMon: {}\n\n", note));
+    report.push_str(&format!("PresentMon: {}\n", note));
+    report.push_str(&format!(
+        "PresentMode: {} | MsBetweenDisplayChange: {} ms\n\n",
+        present_mode.unwrap_or("н/д"),
+        display_interval_ms.map(|value| format!("{:.2}", value)).unwrap_or_else(|| "н/д".to_string())
+    ));
 
     report.push_str("НЕСИСТЕМНЫЕ DLL / МОДЫ\n----------------------\n");
     if info.non_system_dll_paths.is_empty() {
@@ -1388,6 +1438,8 @@ pub fn run_session(
     let mut last_gpu_query = Instant::now() - Duration::from_secs(5);
     let mut gpu = GpuSample { utilization: None, vram_mb: None, process_vram_mb: None, clock_mhz: None, name: None };
     let mut last_stutter: Option<Instant> = None;
+    let mut latest_present_mode: Option<String> = None;
+    let mut latest_display_interval_ms: Option<f64> = None;
     let mut previous_frames = VecDeque::new();
     let mut previous_thread_times = HashMap::new();
     let mut previous_thread_time = Instant::now();
@@ -1463,7 +1515,14 @@ pub fn run_session(
             }
         }
         let new_frames = presentmon_csv.read_available();
-        for frame in new_frames {
+        for presentmon_frame in new_frames {
+            if let Some(mode) = presentmon_frame.present_mode {
+                latest_present_mode = Some(mode);
+            }
+            if let Some(interval) = presentmon_frame.display_interval_ms {
+                latest_display_interval_ms = Some(interval);
+            }
+            let Some(frame) = presentmon_frame.frametime_ms else { continue; };
             aggregate.frames += 1;
             frames.push_back(frame);
             while frames.len() > 1000 { frames.pop_front(); }
@@ -1530,6 +1589,8 @@ pub fn run_session(
             average_fps,
             low_1_fps,
             frametime_ms: frametime,
+            present_mode: latest_present_mode.clone(),
+            display_interval_ms: latest_display_interval_ms,
             cpu_total_percent: cpu_total,
             process_cpu_percent: process_cpu,
             max_core_percent: max_core,
@@ -1561,10 +1622,18 @@ pub fn run_session(
         pm_shutdown_status = terminate_presentmon_session(exe, &session_name);
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
-            for frame in presentmon_csv.read_available() {
-                aggregate.frames += 1;
-                frames.push_back(frame);
-                while frames.len() > 1000 { frames.pop_front(); }
+            for presentmon_frame in presentmon_csv.read_available() {
+                if let Some(mode) = presentmon_frame.present_mode {
+                    latest_present_mode = Some(mode);
+                }
+                if let Some(interval) = presentmon_frame.display_interval_ms {
+                    latest_display_interval_ms = Some(interval);
+                }
+                if let Some(frame) = presentmon_frame.frametime_ms {
+                    aggregate.frames += 1;
+                    frames.push_back(frame);
+                    while frames.len() > 1000 { frames.pop_front(); }
+                }
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -1605,10 +1674,18 @@ pub fn run_session(
             Err(_) => break,
         }
     }
-    for frame in presentmon_csv.finish() {
-        aggregate.frames += 1;
-        frames.push_back(frame);
-        while frames.len() > 1000 { frames.pop_front(); }
+    for presentmon_frame in presentmon_csv.finish() {
+        if let Some(mode) = presentmon_frame.present_mode {
+            latest_present_mode = Some(mode);
+        }
+        if let Some(interval) = presentmon_frame.display_interval_ms {
+            latest_display_interval_ms = Some(interval);
+        }
+        if let Some(frame) = presentmon_frame.frametime_ms {
+            aggregate.frames += 1;
+            frames.push_back(frame);
+            while frames.len() > 1000 { frames.pop_front(); }
+        }
     }
     if aggregate.frames == 0 && telemetry_note.contains("PresentMon запущен") {
         let stderr = if pm_stderr.is_empty() { "stderr пуст".to_string() } else { pm_stderr.join(" | ") };
@@ -1617,7 +1694,13 @@ pub fn run_session(
     let _ = csv.flush();
     drop(csv);
     let ended = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let analysis = build_analysis(&info, &aggregate, &stutters);
+    let analysis = build_analysis(
+        &info,
+        &aggregate,
+        &stutters,
+        latest_present_mode.as_deref(),
+        latest_display_interval_ms,
+    );
     let pm_exe_text = presentmon_exe.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| "недоступен".to_string());
     let pm_arguments_text = if pm_arguments.is_empty() {
         "PresentMon не запускался".to_string()
@@ -1654,6 +1737,8 @@ pub fn run_session(
         &telemetry_note,
         &pm_diagnostics,
         gpu.name.as_deref(),
+        latest_present_mode.as_deref(),
+        latest_display_interval_ms,
         optimized,
         &started,
         &ended,
@@ -1686,57 +1771,79 @@ impl CommandCreationFlags for Command {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_presentmon_line;
+    use super::{is_dwm_composed_30fps, parse_presentmon_line};
 
     #[test]
-    fn parses_presentmon_261_bom_and_pascal_case_columns() {
+    fn parses_presentmon_261_bom_whitespace_and_pascal_case_columns() {
         let mut header = None;
         let mut previous_time = None;
         let parsed = parse_presentmon_line(
-            "\u{feff}Application,ProcessID,PresentMode,MsBetweenPresents,MsBetweenDisplayChange,MsGPUBusy,MsCPUBusy,TimeInMs",
+            "\u{feff} Application, ProcessID, PresentMode, MsBetweenPresents, MsBetweenDisplayChange, MsGPUBusy, MsCPUBusy, TimeInMs",
             &mut header,
             &mut previous_time,
         );
         assert!(parsed.is_none());
-        let frame = parse_presentmon_line(
-            "witcher.exe,123,Hardware: Independent Flip,16.67,16.70,2.1,4.0,1000.0",
+        let row = parse_presentmon_line(
+            "witcher.exe,123,Hardware: Independent Flip,16.67,33.33,2.1,4.0,1000.0",
             &mut header,
             &mut previous_time,
-        );
-        assert!((frame.unwrap() - 16.67).abs() < 0.001);
+        ).unwrap();
+        assert!((row.frametime_ms.unwrap() - 16.67).abs() < 0.001);
+        assert_eq!(row.present_mode.as_deref(), Some("Hardware: Independent Flip"));
+        assert!((row.display_interval_ms.unwrap() - 33.33).abs() < 0.001);
     }
 
     #[test]
-    fn uses_display_interval_for_gdi_present_mode() {
+    fn frametime_comes_from_ms_between_presents_for_composed_copy() {
         let mut header = None;
         let mut previous_time = None;
         parse_presentmon_line(
-            "\u{feff}Application,ProcessID,PresentMode,MsBetweenPresents,MsBetweenDisplayChange,MsGPUBusy,MsCPUBusy,TimeInMs",
+            "\u{feff}Application,ProcessID,PresentMode,MsBetweenPresents,MsBetweenDisplayChange,TimeInMs",
             &mut header,
             &mut previous_time,
         );
-        let frame = parse_presentmon_line(
-            "witcher.exe,123,GDI,26.85,16.67,2.1,4.0,1000.0",
+        let row = parse_presentmon_line(
+            "witcher.exe,123,Composed: Copy,16.67,33.33,1000.0",
             &mut header,
             &mut previous_time,
-        );
-        assert!((frame.unwrap() - 16.67).abs() < 0.001);
+        ).unwrap();
+        assert!((row.frametime_ms.unwrap() - 16.67).abs() < 0.001);
+        assert!(is_dwm_composed_30fps(row.present_mode.as_deref(), row.display_interval_ms));
     }
 
     #[test]
-    fn parses_camel_case_header_names() {
+    fn normalizes_time_in_ms_to_seconds_for_fallback() {
         let mut header = None;
         let mut previous_time = None;
-        parse_presentmon_line(
-            "Application,ProcessID,PresentMode,msBetweenPresents,TimeInMs",
-            &mut header,
-            &mut previous_time,
-        );
-        let frame = parse_presentmon_line(
-            "witcher.exe,123,Hardware: Independent Flip,8.33,1000.0",
-            &mut header,
-            &mut previous_time,
-        );
-        assert!((frame.unwrap() - 8.33).abs() < 0.001);
+        parse_presentmon_line("Application,TimeInMs", &mut header, &mut previous_time);
+        let first = parse_presentmon_line("witcher.exe,1000.0", &mut header, &mut previous_time).unwrap();
+        assert!(first.frametime_ms.is_none());
+        let second = parse_presentmon_line("witcher.exe,1016.67", &mut header, &mut previous_time).unwrap();
+        assert!((second.frametime_ms.unwrap() - 16.67).abs() < 0.001);
+    }
+
+    #[test]
+    fn supports_time_in_seconds_and_cpu_start_time_in_ms() {
+        let mut header = None;
+        let mut previous_time = None;
+        parse_presentmon_line("Application,TimeInSeconds", &mut header, &mut previous_time);
+        parse_presentmon_line("witcher.exe,2.0", &mut header, &mut previous_time);
+        let seconds = parse_presentmon_line("witcher.exe,2.01667", &mut header, &mut previous_time).unwrap();
+        assert!((seconds.frametime_ms.unwrap() - 16.67).abs() < 0.001);
+
+        let mut header = None;
+        let mut previous_time = None;
+        parse_presentmon_line("Application,CPUStartTimeInMs", &mut header, &mut previous_time);
+        parse_presentmon_line("witcher.exe,1000.0", &mut header, &mut previous_time);
+        let cpu_start = parse_presentmon_line("witcher.exe,1016.67", &mut header, &mut previous_time).unwrap();
+        assert!((cpu_start.frametime_ms.unwrap() - 16.67).abs() < 0.001);
+    }
+
+    #[test]
+    fn only_flags_composed_copy_near_thirty_fps() {
+        assert!(is_dwm_composed_30fps(Some("Composed: Copy"), Some(33.33)));
+        assert!(is_dwm_composed_30fps(Some("composed: copy"), Some(33.0)));
+        assert!(!is_dwm_composed_30fps(Some("Hardware: Independent Flip"), Some(33.33)));
+        assert!(!is_dwm_composed_30fps(Some("Composed: Copy"), Some(16.67)));
     }
 }

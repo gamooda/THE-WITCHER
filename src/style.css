@@ -113,7 +113,7 @@ h1, h2 { margin: 0; font-size: 13px; font-weight: 700; letter-spacing: .1px; }
 .override-line strong { color: #c3ceda; }
 .detail-note { margin-top: 3px; color: #65768a; font-size: 7px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .analysis-state { color: #a6b0bd; background: #1c2734; border: 1px solid #304155; border-radius: 20px; padding: 4px 8px; font-size: 8px; white-space: nowrap; }
-.analysis-text { color: #bac6d3; white-space: pre-line; font-size: 9px; line-height: 1.35; margin-top: 7px; max-height: 34px; overflow: auto; }
+.analysis-text { color: #bac6d3; white-space: pre-line; font-size: 9px; line-height: 1.35; margin-top: 7px; max-height: 76px; overflow: auto; }
 .analysis-actions { display: flex; align-items: center; gap: 9px; margin-top: 6px; }
 .analysis-actions span { color: #79b99a; font-size: 8px; }
 .report-paths { display: flex; gap: 12px; margin-top: 5px; color: #718196; font: 7px/1.3 Consolas, monospace; overflow: hidden; }
