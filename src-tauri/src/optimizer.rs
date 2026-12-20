@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::Threading::{
     GetProcessAffinityMask, GetPriorityClass, OpenProcess, OpenProcessToken, OpenThread,
     SetProcessAffinityMask, SetPriorityClass, SetThreadIdealProcessor, SetThreadPriority,
-    GetThreadPriority, GetCurrentProcess, HIGH_PRIORITY_CLASS, PROCESS_QUERY_INFORMATION,
+    GetThreadPriority, GetCurrentProcess, ABOVE_NORMAL_PRIORITY_CLASS, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_VM_READ,
     THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
 };
@@ -75,13 +75,6 @@ pub struct OptimizationState {
     pub profile_exists: bool,
     pub profile_path: String,
     pub message: String,
-}
-
-#[repr(C)]
-struct LogicalProcessorInformation {
-    processor_mask: usize,
-    relationship: u32,
-    reserved: [u64; 2],
 }
 
 fn app_directory() -> Result<PathBuf, String> {
@@ -179,34 +172,8 @@ fn process_handle(pid: u32) -> Result<HANDLE, String> {
     }
 }
 
-fn physical_core_zero_mask(system_mask: usize) -> usize {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLogicalProcessorInformation(
-            buffer: *mut LogicalProcessorInformation,
-            returned_length: *mut u32,
-        ) -> i32;
-    }
-    unsafe {
-        let mut length = 0u32;
-        GetLogicalProcessorInformation(std::ptr::null_mut(), &mut length);
-        if length == 0 {
-            return 1usize & system_mask;
-        }
-        let item_size = std::mem::size_of::<LogicalProcessorInformation>();
-        let count = (length as usize + item_size - 1) / item_size;
-        let mut records: Vec<LogicalProcessorInformation> =
-            (0..count).map(|_| std::mem::zeroed()).collect();
-        if GetLogicalProcessorInformation(records.as_mut_ptr(), &mut length) == 0 {
-            return 1usize & system_mask;
-        }
-        records
-            .iter()
-            .filter(|record| record.relationship == 0 && record.processor_mask & 1 != 0)
-            .map(|record| record.processor_mask & system_mask)
-            .fold(0usize, |mask, item| mask | item)
-            .max(1usize & system_mask)
-    }
+fn optimization_affinity_mask(system_mask: usize) -> usize {
+    system_mask & !1usize
 }
 
 fn mask_cores(mask: usize) -> Vec<u32> {
@@ -247,7 +214,7 @@ fn read_thread_backup(thread_id: u32) -> Option<ThreadBackup> {
             return None;
         }
         let priority = GetThreadPriority(handle);
-        let ideal = SetThreadIdealProcessor(handle, usize::BITS as u32);
+        let ideal = SetThreadIdealProcessor(handle, u32::MAX);
         CloseHandle(handle);
         if priority == i32::MAX {
             return None;
@@ -338,7 +305,7 @@ fn write_profile_files(
         process_id: pid,
         process_affinity_mask: affinity_mask as u64,
         allowed_cores: allowed_cores.to_vec(),
-        process_priority: "HIGH_PRIORITY_CLASS".to_string(),
+        process_priority: "ABOVE_NORMAL_PRIORITY_CLASS".to_string(),
         enginefix_fix2: enginefix,
         enginefix_fix8: enginefix,
         enginefix_fix9: enginefix,
@@ -346,7 +313,7 @@ fn write_profile_files(
     };
     save_json(&path, &profile)?;
     let config = format!(
-        "version=1\ntarget_exe_path={}\nprocess_id={}\nprocess_affinity_mask={}\nallowed_cores={}\nprocess_priority=high\nenginefix_fix2={}\nenginefix_fix8={}\nenginefix_fix9={}\n",
+        "version=1\ntarget_exe_path={}\nprocess_id={}\nprocess_affinity_mask={}\nallowed_cores={}\nprocess_priority=above_normal\nenginefix_fix2={}\nenginefix_fix8={}\nenginefix_fix9={}\n",
         exe_path.display(),
         pid,
         affinity_mask,
@@ -377,8 +344,7 @@ pub fn apply_optimization(pid: u32, exe_path: &str) -> Result<OptimizationResult
         return Err(format!("GetProcessAffinityMask: {}", code));
     }
     let original_priority = unsafe { GetPriorityClass(handle) };
-    let excluded = physical_core_zero_mask(system_mask);
-    let target_mask = system_mask & !excluded;
+    let target_mask = optimization_affinity_mask(system_mask);
     if target_mask == 0 {
         unsafe { CloseHandle(handle) };
         return Err("Невозможно исключить CPU 0: не осталось доступных ядер".to_string());
@@ -426,12 +392,12 @@ pub fn apply_optimization(pid: u32, exe_path: &str) -> Result<OptimizationResult
         unsafe { CloseHandle(handle) };
         return Err(format!("SetProcessAffinityMask: {}", code));
     }
-    let priority_set = unsafe { SetPriorityClass(handle, HIGH_PRIORITY_CLASS) } != 0;
+    let priority_set = unsafe { SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
     if !priority_set {
         let code = unsafe { GetLastError() };
         let _ = unsafe { SetProcessAffinityMask(handle, process_mask) };
         unsafe { CloseHandle(handle) };
-        return Err(format!("SetPriorityClass(HIGH): {}", code));
+        return Err(format!("SetPriorityClass(ABOVE_NORMAL): {}", code));
     }
     unsafe { CloseHandle(handle) };
     let enginefix_status = if ini_path.exists() {
@@ -454,7 +420,7 @@ pub fn apply_optimization(pid: u32, exe_path: &str) -> Result<OptimizationResult
         }
     };
     Ok(OptimizationResult {
-        message: "Оптимизация применена. Приоритет HIGH, CPU 0 исключён из affinity. Настройка потоков будет обновляться во время записи метрик.".to_string(),
+        message: "Оптимизация применена. Приоритет ABOVE_NORMAL, CPU 0 исключён из affinity. Приоритет активного потока обновляется во время записи метрик.".to_string(),
         allowed_cores: cores.iter().map(u32::to_string).collect::<Vec<_>>().join(", "),
         enginefix_status,
         profile_path: profile,
@@ -480,37 +446,36 @@ pub fn apply_thread_scheduling(pid: u32, top_thread_id: u32) -> Result<(), Strin
         unsafe { CloseHandle(handle) };
         return Err(format!("GetProcessAffinityMask: {}", code));
     }
-    unsafe { CloseHandle(handle) };
-    let cores = mask_cores(process_mask & system_mask);
-    if cores.is_empty() {
-        return Ok(());
+    let allowed_mask = optimization_affinity_mask(system_mask);
+    if allowed_mask == 0 {
+        unsafe { CloseHandle(handle) };
+        return Err("Для процесса не осталось доступных ядер после исключения CPU 0".to_string());
     }
+    if allowed_mask != process_mask && unsafe { SetProcessAffinityMask(handle, allowed_mask) } == 0 {
+        let code = unsafe { GetLastError() };
+        unsafe { CloseHandle(handle) };
+        return Err(format!("SetProcessAffinityMask: {}", code));
+    }
+    unsafe { CloseHandle(handle) };
     let original: HashMap<u32, ThreadBackup> = backup
         .threads
         .iter()
         .cloned()
         .map(|thread| (thread.thread_id, thread))
         .collect();
-    let ids = thread_ids(pid);
-    for (index, thread_id) in ids.iter().enumerate() {
+    for thread_id in thread_ids(pid) {
         unsafe {
             let thread = OpenThread(
                 THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION,
                 0,
-                *thread_id,
+                thread_id,
             );
             if thread.is_null() {
                 continue;
             }
-            let ideal = if *thread_id == top_thread_id {
-                cores[0]
-            } else {
-                cores[(index + 1) % cores.len()]
-            };
-            let _ = SetThreadIdealProcessor(thread, ideal);
-            if *thread_id == top_thread_id {
-                let _ = SetThreadPriority(thread, 2);
-            } else if let Some(saved) = original.get(thread_id) {
+            if thread_id == top_thread_id {
+                let _ = SetThreadPriority(thread, 1);
+            } else if let Some(saved) = original.get(&thread_id) {
                 let _ = SetThreadPriority(thread, saved.priority);
             }
             CloseHandle(thread);
@@ -579,7 +544,6 @@ pub fn rollback_optimization(pid: u32, exe_path: &str) -> Result<String, String>
                 if let Some(ideal) = thread.ideal_processor {
                     let _ = SetThreadIdealProcessor(handle, ideal);
                 } else {
-                    let _ = SetThreadIdealProcessor(handle, usize::BITS as u32);
                 }
                 CloseHandle(handle);
             }
@@ -607,4 +571,18 @@ pub fn backed_up_exe_path(pid: u32) -> Result<String, String> {
     let backup: SavedBackup = serde_json::from_slice(&fs::read(path).map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())?;
     Ok(backup.exe_path)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::optimization_affinity_mask;
+
+    #[test]
+    fn affinity_mask_excludes_only_logical_cpu_zero() {
+        assert_eq!(optimization_affinity_mask(0b111111), 0b111110);
+        assert_eq!(optimization_affinity_mask(0b101010), 0b101010);
+        assert_eq!(optimization_affinity_mask(0b1), 0);
+        assert_eq!(optimization_affinity_mask(0), 0);
+    }
 }

@@ -14,7 +14,7 @@ use tauri::{Emitter, State};
 #[derive(Default)]
 struct AppState {
     active: Mutex<Option<SessionControl>>,
-    optimized_pid: Mutex<Option<u32>>,
+    optimized_pids: Mutex<Vec<u32>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -30,6 +30,7 @@ struct SessionControl {
     result: Arc<Mutex<Option<RecordingResult>>>,
     sample_index: Arc<AtomicUsize>,
     optimization_marker: Arc<Mutex<Option<usize>>>,
+    optimization_active: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -65,18 +66,20 @@ fn start_recording(app: tauri::AppHandle, state: State<'_, AppState>, pid: u32) 
         return Err("Запись уже выполняется".to_string());
     }
     inspect_process(pid)?;
-    let optimized = *state.optimized_pid.lock().map_err(|e| e.to_string())? == Some(pid);
+    let optimized = state.optimized_pids.lock().map_err(|e| e.to_string())?.contains(&pid);
     let stop = Arc::new(AtomicBool::new(false));
     let result = Arc::new(Mutex::new(None));
     let sample_index = Arc::new(AtomicUsize::new(0));
     let optimization_marker = Arc::new(Mutex::new(None));
+    let optimization_active = Arc::new(AtomicBool::new(optimized));
     let worker_stop = stop.clone();
     let worker_result = result.clone();
     let worker_sample_index = sample_index.clone();
     let worker_optimization_marker = optimization_marker.clone();
+    let worker_optimization_active = optimization_active.clone();
     let handle = std::thread::Builder::new()
         .name(format!("witcher-profiler-{}", pid))
-        .spawn(move || run_session(app, pid, worker_stop, worker_result, worker_sample_index, worker_optimization_marker, optimized))
+        .spawn(move || run_session(app, pid, worker_stop, worker_result, worker_sample_index, worker_optimization_marker, optimized, worker_optimization_active))
         .map_err(|e| e.to_string())?;
     *active = Some(SessionControl {
         pid,
@@ -84,6 +87,7 @@ fn start_recording(app: tauri::AppHandle, state: State<'_, AppState>, pid: u32) 
         result,
         sample_index,
         optimization_marker,
+        optimization_active,
         handle: Some(handle),
     });
     Ok("Запись запущена. Метрики обновляются в фоновом потоке.".to_string())
@@ -119,7 +123,15 @@ fn optimize_process(
     let marker_index = recording_marker.or(sample_index);
     let marker_timestamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
     let result = apply_optimization(pid, &info.exe_path)?;
-    *state.optimized_pid.lock().map_err(|e| e.to_string())? = Some(pid);
+    {
+        let mut optimized = state.optimized_pids.lock().map_err(|e| e.to_string())?;
+        if !optimized.contains(&pid) {
+            optimized.push(pid);
+        }
+    }
+    if let Some(session) = state.active.lock().map_err(|e| e.to_string())?.as_ref().filter(|session| session.pid == pid) {
+        session.optimization_active.store(true, Ordering::Release);
+    }
     if let Some(index) = marker_index {
         if let Some(session) = state.active.lock().map_err(|e| e.to_string())?.as_ref() {
             if session.pid == pid {
@@ -144,9 +156,9 @@ fn rollback_process_optimization(state: State<'_, AppState>, pid: u32) -> Result
         .map(|info| info.exe_path)
         .or_else(|_| backed_up_exe_path(pid))?;
     let result = rollback_optimization(pid, &exe_path)?;
-    let mut active = state.optimized_pid.lock().map_err(|e| e.to_string())?;
-    if *active == Some(pid) {
-        *active = None;
+    state.optimized_pids.lock().map_err(|e| e.to_string())?.retain(|value| *value != pid);
+    if let Some(session) = state.active.lock().map_err(|e| e.to_string())?.as_ref().filter(|session| session.pid == pid) {
+        session.optimization_active.store(false, Ordering::Release);
     }
     Ok(result)
 }
@@ -154,12 +166,33 @@ fn rollback_process_optimization(state: State<'_, AppState>, pid: u32) -> Result
 #[tauri::command]
 fn get_optimization_state(state: State<'_, AppState>, pid: u32) -> Result<OptimizationState, String> {
     let info = inspect_process(pid)?;
-    let active = *state.optimized_pid.lock().map_err(|e| e.to_string())? == Some(pid);
+    let active = state.optimized_pids.lock().map_err(|e| e.to_string())?.contains(&pid);
     Ok(optimization_state(pid, &info.exe_path, active))
 }
 
+fn shutdown_app(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let session = state.active.lock().ok().and_then(|mut active| active.take());
+    if let Some(mut session) = session {
+        session.optimization_active.store(false, Ordering::Release);
+        session.stop.store(true, Ordering::Release);
+        if let Some(handle) = session.handle.take() {
+            let _ = handle.join();
+        }
+    }
+    let pids = state.optimized_pids.lock().map(|mut optimized| std::mem::take(&mut *optimized)).unwrap_or_default();
+    for pid in pids {
+        let exe_path = inspect_process(pid)
+            .map(|info| info.exe_path)
+            .or_else(|_| backed_up_exe_path(pid));
+        if let Ok(exe_path) = exe_path {
+            let _ = rollback_optimization(pid, &exe_path);
+        }
+    }
+}
+
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             get_processes,
@@ -172,6 +205,16 @@ fn main() {
             rollback_process_optimization,
             get_optimization_state
         ])
-        .run(tauri::generate_context!())
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                shutdown_app(window.app_handle());
+            }
+        })
+        .build(tauri::generate_context!())
         .expect("Witcher Profiler failed to start");
+    app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            shutdown_app(app_handle);
+        }
+    });
 }

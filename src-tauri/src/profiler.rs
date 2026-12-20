@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -869,54 +869,6 @@ fn presentmon_probe(exe: &Path) -> (String, Vec<String>, Vec<String>, String) {
     }
 }
 
-fn stop_stale_presentmon_sessions() -> Vec<String> {
-    let output = match Command::new("logman")
-        .args(["query", "-ets"])
-        .creation_flags(0x08000000)
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) => return vec![format!("logman query -ets: {}", error)],
-    };
-
-    let listing = String::from_utf8_lossy(&output.stdout);
-    let mut stopped = Vec::new();
-    for line in listing.lines() {
-        let name = line.split_whitespace().next().unwrap_or("").trim();
-        let lower = name.to_ascii_lowercase();
-        if lower == "presentmon"
-            || lower == "witcherprofiler"
-            || lower.starts_with("witcherprofiler_")
-        {
-            let result = Command::new("logman")
-                .args(["stop", name, "-ets"])
-                .creation_flags(0x08000000)
-                .output();
-            match result {
-                Ok(value) if value.status.success() => stopped.push(format!("{}: остановлена через logman", name)),
-                Ok(value) => stopped.push(format!(
-                    "{}: logman завершился с кодом {}",
-                    name,
-                    value.status.code().map(|code| code.to_string()).unwrap_or_else(|| "н/д".to_string())
-                )),
-                Err(error) => stopped.push(format!("{}: {}", name, error)),
-            }
-        }
-    }
-    if stopped.is_empty() {
-        if output.status.success() {
-            vec!["Зависшие сессии PresentMon/WitcherProfiler не найдены".to_string()]
-        } else {
-            vec![format!(
-                "logman query -ets завершился с кодом {}",
-                output.status.code().map(|code| code.to_string()).unwrap_or_else(|| "н/д".to_string())
-            )]
-        }
-    } else {
-        stopped
-    }
-}
-
 fn terminate_presentmon_session(exe: &Path, session_name: &str) -> String {
     match Command::new(exe)
         .arg("--session_name")
@@ -930,6 +882,68 @@ fn terminate_presentmon_session(exe: &Path, session_name: &str) -> String {
             output.status.code().map(|code| code.to_string()).unwrap_or_else(|| "н/д".to_string())
         ),
         Err(error) => format!("terminate_existing_session: {}", error),
+    }
+}
+
+
+struct PresentMonProcess {
+    child: Option<Child>,
+    exe: PathBuf,
+    session_name: String,
+}
+
+impl PresentMonProcess {
+    fn new(child: Child, exe: PathBuf, session_name: String) -> Self {
+        Self {
+            child: Some(child),
+            exe,
+            session_name,
+        }
+    }
+
+    fn request_shutdown(&self) -> String {
+        terminate_presentmon_session(&self.exe, &self.session_name)
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        match self.child.as_mut() {
+            Some(child) => child.try_wait(),
+            None => Ok(None),
+        }
+    }
+
+    fn kill(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    fn wait(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for PresentMonProcess {
+    fn drop(&mut self) {
+        if self.child.is_none() {
+            return;
+        }
+        let _ = self.request_shutdown();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match self.try_wait() {
+                Ok(Some(_)) => {
+                    self.wait();
+                    return;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(100)),
+                Err(_) => break,
+            }
+        }
+        self.kill();
+        self.wait();
     }
 }
 
@@ -1321,6 +1335,7 @@ pub fn run_session(
     sample_index: Arc<AtomicUsize>,
     optimization_marker: Arc<Mutex<Option<usize>>>,
     optimized: bool,
+    optimization_active: Arc<AtomicBool>,
 ) {
     let info = match inspect_process(pid) {
         Ok(value) => value,
@@ -1339,12 +1354,12 @@ pub fn run_session(
     let started = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let report_path = logs_dir.join(format!("report_{}.txt", stamp));
     let metrics_path = logs_dir.join(format!("metrics_{}.csv", stamp));
-    let session_name = "WitcherProfiler".to_string();
+    let session_name = format!("WitcherProfiler_{}_{}", pid, Local::now().format("%Y%m%d%H%M%S%f"));
     let presentmon_exe = std::env::current_exe().ok().and_then(|path| path.parent().map(|dir| dir.join("PresentMon.exe")));
     let presentmon_csv_path = logs_dir.join(format!("presentmon_{}.csv", stamp));
     let _ = fs::remove_file(&presentmon_csv_path);
     let mut presentmon_csv = PresentMonCsvReader::new(presentmon_csv_path.clone());
-    let mut presentmon: Option<Child> = None;
+    let mut presentmon: Option<PresentMonProcess> = None;
     let (pm_sender, pm_receiver) = mpsc::channel();
     let mut pm_readers = Vec::new();
     let mut pm_stdout = Vec::new();
@@ -1353,7 +1368,7 @@ pub fn run_session(
     let mut pm_probe_stdout = Vec::new();
     let mut pm_probe_stderr = Vec::new();
     let mut pm_probe_status = "не выполнялась".to_string();
-    let mut stale_session_log = Vec::new();
+    let stale_session_log = vec![format!("Глобальные ETW-сессии не затрагивались; используется отдельная сессия {}", session_name)];
     let mut pm_shutdown_status = "PresentMon не запускался".to_string();
     let mut pm_arguments: Vec<String> = Vec::new();
     let mut telemetry_note: String;
@@ -1363,8 +1378,6 @@ pub fn run_session(
         pm_probe_stdout = probe_stdout;
         pm_probe_stderr = probe_stderr;
         pm_probe_status = probe_status;
-        stale_session_log = stop_stale_presentmon_sessions();
-        pm_shutdown_status = terminate_presentmon_session(exe, &session_name);
         pm_arguments = vec![
             "--process_id".to_string(),
             pid.to_string(),
@@ -1406,7 +1419,7 @@ pub fn run_session(
                         }
                     }));
                 }
-                presentmon = Some(child);
+                presentmon = Some(PresentMonProcess::new(child, exe.clone(), session_name.clone()));
                 telemetry_note = match privilege_note.as_deref() {
                     Some(note) => format!("PresentMon запущен: ETW capture, CSV: {}; {}", presentmon_csv_path.display(), note),
                     None => format!("PresentMon запущен: ETW capture, CSV: {}.", presentmon_csv_path.display()),
@@ -1507,8 +1520,7 @@ pub fn run_session(
         let private_bytes = native.as_ref().and_then(|value| value.private_bytes_mb);
         let (top_thread_id, top_thread_cpu) = sample_top_thread(pid, &mut previous_thread_times, previous_thread_time.elapsed());
         previous_thread_time = Instant::now();
-        let optimization_applied = optimized
-            || optimization_marker.lock().map(|marker| marker.is_some()).unwrap_or(false);
+        let optimization_applied = optimization_active.load(Ordering::Acquire);
         if optimization_applied && last_thread_scheduling.elapsed() >= Duration::from_secs(1) {
             if let Some(thread_id) = top_thread_id {
                 if let Err(error) = crate::optimizer::apply_thread_scheduling(pid, thread_id) {
@@ -1653,8 +1665,8 @@ pub fn run_session(
         let _ = app.emit("metrics", &live);
         thread::sleep(Duration::from_millis(100).saturating_sub(tick.elapsed()));
     }
-    if let (Some(mut child), Some(exe)) = (presentmon.take(), presentmon_exe.as_ref()) {
-        pm_shutdown_status = terminate_presentmon_session(exe, &session_name);
+    if let Some(mut child) = presentmon.take() {
+        pm_shutdown_status = child.request_shutdown();
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
             for presentmon_frame in presentmon_csv.read_available() {
@@ -1690,10 +1702,10 @@ pub fn run_session(
             }
         }
         if child.try_wait().ok().flatten().is_none() {
-            let _ = child.kill();
+            child.kill();
             pm_shutdown_status.push_str("; процесс принудительно завершён после ожидания сброса CSV");
         }
-        let _ = child.wait();
+        child.wait();
     }
     for reader in pm_readers {
         let _ = reader.join();
