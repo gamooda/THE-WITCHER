@@ -705,12 +705,6 @@ fn parse_presentmon_line(
         Some(time_in_seconds)
     });
 
-    let relative_time_ms = current_time_seconds.map(|time| {
-        let row_time_ms = time * 1000.0;
-        let first_time_ms = first_row_time_ms.get_or_insert(row_time_ms);
-        (row_time_ms - *first_time_ms).max(0.0)
-    });
-
     let present_mode = find_column(&["PresentMode"])
         .and_then(|index| values.get(index))
         .map(|value| value.trim().to_string())
@@ -733,6 +727,16 @@ fn parse_presentmon_line(
         let frame = previous_time.map(|previous| (time - previous) * 1000.0);
         *previous_time = Some(time);
         frame.filter(|value| value.is_finite() && *value > 0.0 && *value < 10000.0)
+    } else {
+        None
+    };
+
+    let relative_time_ms = if resolved_frametime.is_some() {
+        current_time_seconds.map(|time| {
+            let row_time_ms = time * 1000.0;
+            let first_time_ms = first_row_time_ms.get_or_insert(row_time_ms);
+            (row_time_ms - *first_time_ms).max(0.0)
+        })
     } else {
         None
     };
@@ -1853,6 +1857,14 @@ mod tests {
             &mut previous_time,
             &mut first_row_time_ms,
         ).is_none());
+        let no_frame = parse_presentmon_line(
+            "witcher.exe,123,0,5200.0,",
+            &mut header,
+            &mut previous_time,
+            &mut first_row_time_ms,
+        ).unwrap();
+        assert!(no_frame.frametime_ms.is_none());
+        assert_eq!(no_frame.relative_time_ms, None);
         let first = parse_presentmon_line(
             "witcher.exe,123,0,5339.34,16.67",
             &mut header,
