@@ -1387,6 +1387,7 @@ pub fn run_session(
             session_name.clone(),
             "--stop_existing_session".to_string(),
             "--no_console_stats".to_string(),
+            "--no_track_input".to_string(),
         ];
         let child = Command::new(exe)
             .args(&pm_arguments)
