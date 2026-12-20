@@ -1,6 +1,5 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, LUID};
@@ -8,23 +7,12 @@ use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, TOKEN_PRIVILEGES,
     SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Thread32First, Thread32Next, THREADENTRY32, TH32CS_SNAPTHREAD,
-};
 use windows_sys::Win32::System::Threading::{
-    GetProcessAffinityMask, GetPriorityClass, OpenProcess, OpenProcessToken, OpenThread,
-    SetProcessAffinityMask, SetPriorityClass, SetThreadIdealProcessor, SetThreadPriority,
-    GetThreadPriority, GetCurrentProcess, ABOVE_NORMAL_PRIORITY_CLASS, PROCESS_QUERY_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_VM_READ,
-    THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
+    GetProcessAffinityMask, GetPriorityClass, OpenProcess, OpenProcessToken,
+    SetProcessAffinityMask, SetPriorityClass, GetCurrentProcess, ABOVE_NORMAL_PRIORITY_CLASS,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    PROCESS_VM_READ,
 };
-
-#[derive(Clone, Serialize, Deserialize)]
-struct ThreadBackup {
-    thread_id: u32,
-    priority: i32,
-    ideal_processor: Option<u32>,
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct FileBackup {
@@ -38,7 +26,6 @@ struct SavedBackup {
     exe_path: String,
     process_affinity_mask: u64,
     priority_class: u32,
-    threads: Vec<ThreadBackup>,
     config_backups: Vec<FileBackup>,
     generated_files: Vec<String>,
     backup_created: String,
@@ -182,62 +169,6 @@ fn mask_cores(mask: usize) -> Vec<u32> {
         .collect()
 }
 
-fn thread_ids(pid: u32) -> Vec<u32> {
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot.is_null() || snapshot as isize == -1 {
-        return Vec::new();
-    }
-    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-    let mut ids = Vec::new();
-    let mut ok = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-    while ok {
-        if entry.th32OwnerProcessID == pid {
-            ids.push(entry.th32ThreadID);
-        }
-        ok = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-    }
-    unsafe { CloseHandle(snapshot) };
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}
-
-fn read_thread_backup(thread_id: u32) -> Option<ThreadBackup> {
-    unsafe {
-        let handle = OpenThread(
-            THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION,
-            0,
-            thread_id,
-        );
-        if handle.is_null() {
-            return None;
-        }
-        let priority = GetThreadPriority(handle);
-        let ideal = SetThreadIdealProcessor(handle, u32::MAX);
-        CloseHandle(handle);
-        if priority == i32::MAX {
-            return None;
-        }
-        Some(ThreadBackup {
-            thread_id,
-            priority,
-            ideal_processor: if ideal == u32::MAX { None } else { Some(ideal) },
-        })
-    }
-}
-
-fn insert_thread_backups(pid: u32, backup: &mut SavedBackup) {
-    for thread_id in thread_ids(pid) {
-        if backup.threads.iter().any(|entry| entry.thread_id == thread_id) {
-            continue;
-        }
-        if let Some(thread) = read_thread_backup(thread_id) {
-            backup.threads.push(thread);
-        }
-    }
-}
-
 fn update_enginefix_ini(path: &Path) -> Result<String, String> {
     let source = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
@@ -378,12 +309,10 @@ pub fn apply_optimization(pid: u32, exe_path: &str) -> Result<OptimizationResult
         exe_path: exe.display().to_string(),
         process_affinity_mask: process_mask as u64,
         priority_class: original_priority,
-        threads: Vec::new(),
         config_backups,
         generated_files,
         backup_created: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
     };
-    insert_thread_backups(pid, &mut backup);
     let backup_file = backup_path(pid)?;
     save_json(&backup_file, &backup)?;
     let affinity_set = unsafe { SetProcessAffinityMask(handle, target_mask) } != 0;
@@ -420,68 +349,11 @@ pub fn apply_optimization(pid: u32, exe_path: &str) -> Result<OptimizationResult
         }
     };
     Ok(OptimizationResult {
-        message: "Оптимизация применена. Приоритет ABOVE_NORMAL, CPU 0 исключён из affinity. Приоритет активного потока обновляется во время записи метрик.".to_string(),
+        message: "Оптимизация применена: приоритет процесса ABOVE_NORMAL, CPU 0 исключён из affinity. Потоки игры не перенастраиваются.".to_string(),
         allowed_cores: cores.iter().map(u32::to_string).collect::<Vec<_>>().join(", "),
         enginefix_status,
         profile_path: profile,
     })
-}
-
-pub fn apply_thread_scheduling(pid: u32, top_thread_id: u32) -> Result<(), String> {
-    let path = backup_path(pid)?;
-    if !path.exists() {
-        return Ok(());
-    }
-    enable_debug_privilege()?;
-    let mut backup: SavedBackup =
-        serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    insert_thread_backups(pid, &mut backup);
-    save_json(&path, &backup)?;
-    let handle = process_handle(pid)?;
-    let mut process_mask = 0usize;
-    let mut system_mask = 0usize;
-    if unsafe { GetProcessAffinityMask(handle, &mut process_mask, &mut system_mask) } == 0 {
-        let code = unsafe { GetLastError() };
-        unsafe { CloseHandle(handle) };
-        return Err(format!("GetProcessAffinityMask: {}", code));
-    }
-    let allowed_mask = optimization_affinity_mask(system_mask);
-    if allowed_mask == 0 {
-        unsafe { CloseHandle(handle) };
-        return Err("Для процесса не осталось доступных ядер после исключения CPU 0".to_string());
-    }
-    if allowed_mask != process_mask && unsafe { SetProcessAffinityMask(handle, allowed_mask) } == 0 {
-        let code = unsafe { GetLastError() };
-        unsafe { CloseHandle(handle) };
-        return Err(format!("SetProcessAffinityMask: {}", code));
-    }
-    unsafe { CloseHandle(handle) };
-    let original: HashMap<u32, ThreadBackup> = backup
-        .threads
-        .iter()
-        .cloned()
-        .map(|thread| (thread.thread_id, thread))
-        .collect();
-    for thread_id in thread_ids(pid) {
-        unsafe {
-            let thread = OpenThread(
-                THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION,
-                0,
-                thread_id,
-            );
-            if thread.is_null() {
-                continue;
-            }
-            if thread_id == top_thread_id {
-                let _ = SetThreadPriority(thread, 1);
-            } else if let Some(saved) = original.get(&thread_id) {
-                let _ = SetThreadPriority(thread, saved.priority);
-            }
-            CloseHandle(thread);
-        }
-    }
-    Ok(())
 }
 
 pub fn optimization_state(pid: u32, exe_path: &str, active: bool) -> OptimizationState {
@@ -529,24 +401,6 @@ pub fn rollback_optimization(pid: u32, exe_path: &str) -> Result<String, String>
             let priority_ok = SetPriorityClass(handle, backup.priority_class) != 0;
             restored_process = affinity_ok && priority_ok;
             CloseHandle(handle);
-        }
-        for thread in &backup.threads {
-            unsafe {
-                let handle = OpenThread(
-                    THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION,
-                    0,
-                    thread.thread_id,
-                );
-                if handle.is_null() {
-                    continue;
-                }
-                let _ = SetThreadPriority(handle, thread.priority);
-                if let Some(ideal) = thread.ideal_processor {
-                    let _ = SetThreadIdealProcessor(handle, ideal);
-                } else {
-                }
-                CloseHandle(handle);
-            }
         }
     }
     for config in &backup.config_backups {

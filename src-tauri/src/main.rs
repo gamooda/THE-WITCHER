@@ -30,7 +30,6 @@ struct SessionControl {
     result: Arc<Mutex<Option<RecordingResult>>>,
     sample_index: Arc<AtomicUsize>,
     optimization_marker: Arc<Mutex<Option<usize>>>,
-    optimization_active: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -71,15 +70,13 @@ fn start_recording(app: tauri::AppHandle, state: State<'_, AppState>, pid: u32) 
     let result = Arc::new(Mutex::new(None));
     let sample_index = Arc::new(AtomicUsize::new(0));
     let optimization_marker = Arc::new(Mutex::new(None));
-    let optimization_active = Arc::new(AtomicBool::new(optimized));
     let worker_stop = stop.clone();
     let worker_result = result.clone();
     let worker_sample_index = sample_index.clone();
     let worker_optimization_marker = optimization_marker.clone();
-    let worker_optimization_active = optimization_active.clone();
     let handle = std::thread::Builder::new()
         .name(format!("witcher-profiler-{}", pid))
-        .spawn(move || run_session(app, pid, worker_stop, worker_result, worker_sample_index, worker_optimization_marker, optimized, worker_optimization_active))
+        .spawn(move || run_session(app, pid, worker_stop, worker_result, worker_sample_index, worker_optimization_marker, optimized))
         .map_err(|e| e.to_string())?;
     *active = Some(SessionControl {
         pid,
@@ -87,7 +84,6 @@ fn start_recording(app: tauri::AppHandle, state: State<'_, AppState>, pid: u32) 
         result,
         sample_index,
         optimization_marker,
-        optimization_active,
         handle: Some(handle),
     });
     Ok("Запись запущена. Метрики обновляются в фоновом потоке.".to_string())
@@ -129,9 +125,6 @@ fn optimize_process(
             optimized.push(pid);
         }
     }
-    if let Some(session) = state.active.lock().map_err(|e| e.to_string())?.as_ref().filter(|session| session.pid == pid) {
-        session.optimization_active.store(true, Ordering::Release);
-    }
     if let Some(index) = marker_index {
         if let Some(session) = state.active.lock().map_err(|e| e.to_string())?.as_ref() {
             if session.pid == pid {
@@ -157,9 +150,6 @@ fn rollback_process_optimization(state: State<'_, AppState>, pid: u32) -> Result
         .or_else(|_| backed_up_exe_path(pid))?;
     let result = rollback_optimization(pid, &exe_path)?;
     state.optimized_pids.lock().map_err(|e| e.to_string())?.retain(|value| *value != pid);
-    if let Some(session) = state.active.lock().map_err(|e| e.to_string())?.as_ref().filter(|session| session.pid == pid) {
-        session.optimization_active.store(false, Ordering::Release);
-    }
     Ok(result)
 }
 
@@ -174,7 +164,6 @@ fn shutdown_app(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
     let session = state.active.lock().ok().and_then(|mut active| active.take());
     if let Some(mut session) = session {
-        session.optimization_active.store(false, Ordering::Release);
         session.stop.store(true, Ordering::Release);
         if let Some(handle) = session.handle.take() {
             let _ = handle.join();

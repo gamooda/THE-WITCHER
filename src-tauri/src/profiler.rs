@@ -118,6 +118,17 @@ pub struct StutterEvent {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FrameMetrics {
+    pub frame_count: usize,
+    pub current_fps: Option<f64>,
+    pub average_fps: Option<f64>,
+    pub low_1_fps: Option<f64>,
+    pub average_frametime_ms: Option<f64>,
+    pub current_frametime_ms: Option<f64>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RecordingResult {
     pub report_path: String,
     pub metrics_path: String,
@@ -125,6 +136,9 @@ pub struct RecordingResult {
     pub stutters: usize,
     pub samples: usize,
     pub report_text: String,
+    pub frame_metrics: FrameMetrics,
+    pub before_frame_metrics: Option<FrameMetrics>,
+    pub after_frame_metrics: Option<FrameMetrics>,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +176,12 @@ struct PresentMonFrame {
     frametime_ms: Option<f64>,
     present_mode: Option<String>,
     display_interval_ms: Option<f64>,
+}
+
+#[derive(Clone)]
+struct TimedFrame {
+    relative_time_ms: f64,
+    frametime_ms: f64,
 }
 
 struct GpuSample {
@@ -1022,6 +1042,100 @@ fn frame_summary(frame_times: &VecDeque<f64>) -> (Option<f64>, Option<f64>, Opti
     (current, average_fps, low_1)
 }
 
+fn store_presentmon_frame(
+    relative_time_ms: Option<f64>,
+    frametime_ms: Option<f64>,
+    all_frames: &mut Vec<TimedFrame>,
+    recent_frames: &mut VecDeque<f64>,
+) -> Option<(f64, f64)> {
+    let frametime = frametime_ms.filter(|value| value.is_finite() && *value > 0.0 && *value < 10000.0)?;
+    let relative_time = relative_time_ms
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or_else(|| {
+            all_frames
+                .last()
+                .map(|previous| previous.relative_time_ms + frametime)
+                .unwrap_or(0.0)
+        });
+    all_frames.push(TimedFrame {
+        relative_time_ms: relative_time,
+        frametime_ms: frametime,
+    });
+    recent_frames.push_back(frametime);
+    while recent_frames.len() > 1000 {
+        recent_frames.pop_front();
+    }
+    Some((relative_time, frametime))
+}
+
+fn calculate_frame_metrics(frames: &[TimedFrame]) -> FrameMetrics {
+    let mut ordered: Vec<&TimedFrame> = frames
+        .iter()
+        .filter(|frame| {
+            frame.relative_time_ms.is_finite()
+                && frame.relative_time_ms >= 0.0
+                && frame.frametime_ms.is_finite()
+                && frame.frametime_ms > 0.0
+                && frame.frametime_ms < 10000.0
+        })
+        .collect();
+    ordered.sort_by(|left, right| left.relative_time_ms.total_cmp(&right.relative_time_ms));
+    if ordered.is_empty() {
+        return FrameMetrics {
+            frame_count: 0,
+            current_fps: None,
+            average_fps: None,
+            low_1_fps: None,
+            average_frametime_ms: None,
+            current_frametime_ms: None,
+        };
+    }
+    let frametimes: Vec<f64> = ordered.iter().map(|frame| frame.frametime_ms).collect();
+    let average_frametime = frametimes.iter().sum::<f64>() / frametimes.len() as f64;
+    let current_frametime = frametimes.last().copied();
+    let current_fps = current_frametime.map(|value| 1000.0 / value);
+    let average_fps = if average_frametime > 0.0 {
+        Some(1000.0 / average_frametime)
+    } else {
+        None
+    };
+    let mut slowest = frametimes;
+    slowest.sort_by(|left, right| right.total_cmp(left));
+    let slow_count = ((slowest.len() as f64 * 0.01).ceil() as usize).max(1);
+    let slow_average = slowest.iter().take(slow_count).sum::<f64>() / slow_count as f64;
+    let low_1_fps = if slow_average > 0.0 {
+        Some(1000.0 / slow_average)
+    } else {
+        None
+    };
+    FrameMetrics {
+        frame_count: ordered.len(),
+        current_fps,
+        average_fps,
+        low_1_fps,
+        average_frametime_ms: Some(average_frametime),
+        current_frametime_ms: current_frametime,
+    }
+}
+
+fn split_frame_metrics(
+    frames: &[TimedFrame],
+    marker_elapsed_ms: Option<f64>,
+) -> Option<(FrameMetrics, FrameMetrics)> {
+    let marker = marker_elapsed_ms?;
+    let before: Vec<TimedFrame> = frames
+        .iter()
+        .filter(|frame| frame.relative_time_ms < marker)
+        .cloned()
+        .collect();
+    let after: Vec<TimedFrame> = frames
+        .iter()
+        .filter(|frame| frame.relative_time_ms >= marker)
+        .cloned()
+        .collect();
+    Some((calculate_frame_metrics(&before), calculate_frame_metrics(&after)))
+}
+
 fn median(values: &VecDeque<f64>) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -1139,10 +1253,6 @@ where
     }
 }
 
-fn phase_low_fps(samples: &[LiveMetrics]) -> Option<f64> {
-    average_metric(samples, |sample| sample.low_1_fps)
-}
-
 fn phase_stutter_count(stutters: &[StutterEvent], start: usize, end: usize) -> usize {
     stutters.iter().filter(|event| event.sample_index >= start && event.sample_index < end).count()
 }
@@ -1184,6 +1294,10 @@ fn format_report(
     aggregate: &Aggregate,
     stutters: &[StutterEvent],
     samples: &[LiveMetrics],
+    frame_samples: &[TimedFrame],
+    frame_metrics: &FrameMetrics,
+    phase_frame_metrics: Option<&(FrameMetrics, FrameMetrics)>,
+    marker_elapsed_ms: Option<f64>,
     optimization_marker: Option<usize>,
     analysis: &str,
     note: &str,
@@ -1203,7 +1317,7 @@ fn format_report(
     report.push_str(&format!("ОС: {} | CPU: {} | Ядер: {} | RAM: {:.0} МБ\n", info.operating_system, info.cpu_name, info.logical_cores, info.total_memory_mb));
     report.push_str(&format!("GPU: {}\nАрхитектура: {} | LAA: {} | Адресный лимит: {}\n", gpu_name.unwrap_or("н/д"), info.architecture, info.large_address_aware.map(|value| if value { "Включён" } else { "Выключен" }).unwrap_or("н/д"), info.address_space_limit));
     report.push_str(&format!("Приоритет: {} | Affinity: {}\n", info.priority, info.affinity));
-    report.push_str(&format!("Точек телеметрии: {} | Кадров PresentMon: {} | Статтеров: {}\n", aggregate.samples, aggregate.frames, stutters.len()));
+    report.push_str(&format!("Точек телеметрии: {} | Кадров PresentMon: {} | FPS avg: {} | 1% Low: {} | Frametime avg: {} мс | Статтеров: {}\n", aggregate.samples, aggregate.frames, frame_metrics.average_fps.map(|value| format!("{:.2}", value)).unwrap_or_else(|| "н/д".to_string()), frame_metrics.low_1_fps.map(|value| format!("{:.2}", value)).unwrap_or_else(|| "н/д".to_string()), frame_metrics.average_frametime_ms.map(|value| format!("{:.2}", value)).unwrap_or_else(|| "н/д".to_string()), stutters.len()));
     report.push_str(&format!("PresentMon: {}\n", note));
     report.push_str(&format!(
         "PresentMode: {} | MsBetweenDisplayChange: {} ms\n\n",
@@ -1243,10 +1357,12 @@ fn format_report(
         let after = &samples[split..];
         report.push_str(&format!("{:<20} | {:>10} | {:>10} | {:>24}\n", "Метрика", "ДО", "ПОСЛЕ", "ИЗМЕНЕНИЕ"));
         report.push_str("---------------------+------------+------------+--------------------------\n");
-        report.push_str(&format!("Маркер сэмпла: {}\n", marker));
-        report.push_str(&comparison_line("Средний FPS", average_metric(before, |s| s.fps), average_metric(after, |s| s.fps), ""));
-        report.push_str(&comparison_line("1% Low FPS", phase_low_fps(before), phase_low_fps(after), ""));
-        report.push_str(&comparison_line("Frametime avg", average_metric(before, |s| s.frametime_ms), average_metric(after, |s| s.frametime_ms), " ms"));
+        report.push_str(&format!("Маркер сэмпла: {} | Время кадра: {} мс\n", marker, marker_elapsed_ms.map(|value| format!("{:.1}", value)).unwrap_or_else(|| "н/д".to_string())));
+        let before_frames = phase_frame_metrics.map(|value| &value.0);
+        let after_frames = phase_frame_metrics.map(|value| &value.1);
+        report.push_str(&comparison_line("Средний FPS", before_frames.and_then(|value| value.average_fps), after_frames.and_then(|value| value.average_fps), ""));
+        report.push_str(&comparison_line("1% Low FPS", before_frames.and_then(|value| value.low_1_fps), after_frames.and_then(|value| value.low_1_fps), ""));
+        report.push_str(&comparison_line("Frametime avg", before_frames.and_then(|value| value.average_frametime_ms), after_frames.and_then(|value| value.average_frametime_ms), " ms"));
         report.push_str(&comparison_line("Main thread avg", average_metric(before, |s| s.top_thread_cpu_percent), average_metric(after, |s| s.top_thread_cpu_percent), "%"));
         report.push_str(&comparison_line("Peak core avg", average_metric(before, |s| Some(s.max_core_percent)), average_metric(after, |s| Some(s.max_core_percent)), "%"));
         report.push_str(&comparison_line("GPU avg", average_metric(before, |s| s.gpu_percent), average_metric(after, |s| s.gpu_percent), "%"));
@@ -1263,10 +1379,17 @@ fn format_report(
 
     report.push_str("ПЕРЦЕНТИЛИ МЕТРИК\n-----------------\n");
     report.push_str("Формат: Min / P1 / P5 / Median / Avg / Max\n");
+    let frame_fps_values: Vec<f64> = frame_samples
+        .iter()
+        .filter(|frame| frame.frametime_ms.is_finite() && frame.frametime_ms > 0.0)
+        .map(|frame| 1000.0 / frame.frametime_ms)
+        .collect();
+    let frame_low_values: Vec<f64> = frame_metrics.low_1_fps.into_iter().collect();
+    let frame_frametime_values: Vec<f64> = frame_samples.iter().map(|frame| frame.frametime_ms).collect();
     let rows = [
-        ("FPS", metric_values(samples, |s| s.fps), ""),
-        ("1% Low FPS", metric_values(samples, |s| s.low_1_fps), ""),
-        ("Frametime ms", metric_values(samples, |s| s.frametime_ms), ""),
+        ("FPS", frame_fps_values, ""),
+        ("1% Low FPS", frame_low_values, ""),
+        ("Frametime ms", frame_frametime_values, ""),
         ("Main thread %", metric_values(samples, |s| s.top_thread_cpu_percent), ""),
         ("Peak core %", metric_values(samples, |s| Some(s.max_core_percent)), ""),
         ("Total CPU %", metric_values(samples, |s| Some(s.cpu_total_percent)), ""),
@@ -1335,7 +1458,6 @@ pub fn run_session(
     sample_index: Arc<AtomicUsize>,
     optimization_marker: Arc<Mutex<Option<usize>>>,
     optimized: bool,
-    optimization_active: Arc<AtomicBool>,
 ) {
     let info = match inspect_process(pid) {
         Ok(value) => value,
@@ -1461,6 +1583,7 @@ pub fn run_session(
     let wmi = WMIConnection::new().ok();
     let mut system = System::new_all();
     let mut frames = VecDeque::new();
+    let mut frame_samples: Vec<TimedFrame> = Vec::new();
     let mut aggregate = Aggregate::new();
     let mut stutters = Vec::new();
     let mut session_samples: Vec<LiveMetrics> = Vec::new();
@@ -1477,7 +1600,6 @@ pub fn run_session(
     let mut previous_thread_times = HashMap::new();
     let mut previous_thread_time = Instant::now();
     let mut presentmon_exited = false;
-    let mut last_thread_scheduling = Instant::now() - Duration::from_secs(2);
     let mut last_presentmon_poll = Instant::now() - Duration::from_millis(500);
     let mut latest_presentmon_time_ms: Option<f64> = None;
     let mut last_presentmon_time_update: Option<Instant> = None;
@@ -1521,15 +1643,6 @@ pub fn run_session(
         let private_bytes = native.as_ref().and_then(|value| value.private_bytes_mb);
         let (top_thread_id, top_thread_cpu) = sample_top_thread(pid, &mut previous_thread_times, previous_thread_time.elapsed());
         previous_thread_time = Instant::now();
-        let optimization_applied = optimization_active.load(Ordering::Acquire);
-        if optimization_applied && last_thread_scheduling.elapsed() >= Duration::from_secs(1) {
-            if let Some(thread_id) = top_thread_id {
-                if let Err(error) = crate::optimizer::apply_thread_scheduling(pid, thread_id) {
-                    telemetry_note = format!("Оптимизация потоков: {}", error);
-                }
-            }
-            last_thread_scheduling = Instant::now();
-        }
         if last_gpu_query.elapsed() >= Duration::from_secs(1) {
             gpu = gpu_sample(nvml.as_ref(), wmi.as_ref(), pid);
             last_gpu_query = Instant::now();
@@ -1554,20 +1667,21 @@ pub fn run_session(
             let poll_time = Instant::now();
             let new_frames = presentmon_csv.read_available();
             for presentmon_frame in new_frames {
-                if let Some(relative_time) = presentmon_frame.relative_time_ms {
-                    latest_presentmon_time_ms = Some(relative_time);
-                    last_presentmon_time_update = Some(poll_time);
-                }
                 if let Some(mode) = presentmon_frame.present_mode {
                     latest_present_mode = Some(mode);
                 }
                 if let Some(interval) = presentmon_frame.display_interval_ms {
                     latest_display_interval_ms = Some(interval);
                 }
-                let Some(frame) = presentmon_frame.frametime_ms else { continue; };
+                let Some((relative_time, frame)) = store_presentmon_frame(
+                    presentmon_frame.relative_time_ms,
+                    presentmon_frame.frametime_ms,
+                    &mut frame_samples,
+                    &mut frames,
+                ) else { continue; };
+                latest_presentmon_time_ms = Some(relative_time);
+                last_presentmon_time_update = Some(poll_time);
                 aggregate.frames += 1;
-                frames.push_back(frame);
-                while frames.len() > 1000 { frames.pop_front(); }
                 let baseline = median(&previous_frames).unwrap_or(10.0);
                 if frame > 20.0 || frame > baseline * 2.0 {
                     let allowed = last_stutter.map(|time| time.elapsed() >= Duration::from_millis(700)).unwrap_or(true);
@@ -1671,20 +1785,21 @@ pub fn run_session(
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
             for presentmon_frame in presentmon_csv.read_available() {
-                if let Some(relative_time) = presentmon_frame.relative_time_ms {
-                    latest_presentmon_time_ms = Some(relative_time);
-                    last_presentmon_time_update = Some(Instant::now());
-                }
                 if let Some(mode) = presentmon_frame.present_mode {
                     latest_present_mode = Some(mode);
                 }
                 if let Some(interval) = presentmon_frame.display_interval_ms {
                     latest_display_interval_ms = Some(interval);
                 }
-                if let Some(frame) = presentmon_frame.frametime_ms {
+                if let Some((relative_time, _)) = store_presentmon_frame(
+                    presentmon_frame.relative_time_ms,
+                    presentmon_frame.frametime_ms,
+                    &mut frame_samples,
+                    &mut frames,
+                ) {
+                    latest_presentmon_time_ms = Some(relative_time);
+                    last_presentmon_time_update = Some(Instant::now());
                     aggregate.frames += 1;
-                    frames.push_back(frame);
-                    while frames.len() > 1000 { frames.pop_front(); }
                 }
             }
             match child.try_wait() {
@@ -1727,26 +1842,35 @@ pub fn run_session(
         }
     }
     for presentmon_frame in presentmon_csv.finish() {
-                if let Some(relative_time) = presentmon_frame.relative_time_ms {
-                    latest_presentmon_time_ms = Some(relative_time);
-                    last_presentmon_time_update = Some(Instant::now());
-                }
         if let Some(mode) = presentmon_frame.present_mode {
             latest_present_mode = Some(mode);
         }
         if let Some(interval) = presentmon_frame.display_interval_ms {
             latest_display_interval_ms = Some(interval);
         }
-        if let Some(frame) = presentmon_frame.frametime_ms {
+        if let Some((relative_time, _)) = store_presentmon_frame(
+            presentmon_frame.relative_time_ms,
+            presentmon_frame.frametime_ms,
+            &mut frame_samples,
+            &mut frames,
+        ) {
+            latest_presentmon_time_ms = Some(relative_time);
+            last_presentmon_time_update = Some(Instant::now());
             aggregate.frames += 1;
-            frames.push_back(frame);
-            while frames.len() > 1000 { frames.pop_front(); }
         }
     }
     if aggregate.frames == 0 && telemetry_note.contains("PresentMon запущен") {
         let stderr = if pm_stderr.is_empty() { "stderr пуст".to_string() } else { pm_stderr.join(" | ") };
         telemetry_note = format!("PresentMon не передал ни одного кадра. stderr: {}; временный CSV: {}", stderr, presentmon_csv_path.display());
     }
+    let frame_metrics = calculate_frame_metrics(&frame_samples);
+    let marker = optimization_marker.lock().ok().and_then(|value| *value);
+    let marker_elapsed_ms = marker.and_then(|index| {
+        session_samples
+            .get(index.min(session_samples.len().saturating_sub(1)))
+            .map(|sample| sample.elapsed_ms)
+    });
+    let phase_frame_metrics = split_frame_metrics(&frame_samples, marker_elapsed_ms);
     let _ = csv.flush();
     drop(csv);
     let ended = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1782,12 +1906,15 @@ pub fn run_session(
         if pm_stderr.is_empty() { "пусто".to_string() } else { pm_stderr.join(" | ") },
         pm_csv_lines.join(" | ")
     );
-    let marker = optimization_marker.lock().ok().and_then(|value| *value);
     let report = format_report(
         &info,
         &aggregate,
         &stutters,
         &session_samples,
+        &frame_samples,
+        &frame_metrics,
+        phase_frame_metrics.as_ref(),
+        marker_elapsed_ms,
         marker,
         &analysis,
         &telemetry_note,
@@ -1807,6 +1934,9 @@ pub fn run_session(
         stutters: stutters.len(),
         samples: aggregate.samples,
         report_text: report,
+        frame_metrics,
+        before_frame_metrics: phase_frame_metrics.as_ref().map(|value| value.0.clone()),
+        after_frame_metrics: phase_frame_metrics.as_ref().map(|value| value.1.clone()),
     };
     if let Ok(mut guard) = result.lock() { *guard = Some(session_result.clone()); }
     let _ = app.emit("recording_finished", &session_result);
@@ -1827,7 +1957,7 @@ impl CommandCreationFlags for Command {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_dwm_composed_30fps, parse_presentmon_line};
+    use super::{calculate_frame_metrics, is_dwm_composed_30fps, parse_presentmon_line, split_frame_metrics, TimedFrame};
 
     #[test]
     fn parses_presentmon_261_bom_whitespace_and_pascal_case_columns() {
@@ -2003,4 +2133,37 @@ mod tests {
         assert!(!is_dwm_composed_30fps(Some("Hardware: Independent Flip"), Some(33.33)));
         assert!(!is_dwm_composed_30fps(Some("Composed: Copy"), Some(16.67)));
     }
+
+    #[test]
+    fn calculates_metrics_from_all_presentmon_frames_without_telemetry_samples() {
+        let frames: Vec<TimedFrame> = (0..1467)
+            .map(|index| TimedFrame {
+                relative_time_ms: index as f64 * 16.67,
+                frametime_ms: 16.67,
+            })
+            .collect();
+        let metrics = calculate_frame_metrics(&frames);
+        assert_eq!(metrics.frame_count, 1467);
+        assert!((metrics.current_fps.unwrap() - 1000.0 / 16.67).abs() < 0.001);
+        assert!((metrics.average_fps.unwrap() - 1000.0 / 16.67).abs() < 0.001);
+        assert!((metrics.low_1_fps.unwrap() - 1000.0 / 16.67).abs() < 0.001);
+        assert!((metrics.average_frametime_ms.unwrap() - 16.67).abs() < 0.001);
+        assert!((metrics.current_frametime_ms.unwrap() - 16.67).abs() < 0.001);
+    }
+
+    #[test]
+    fn splits_frame_metrics_by_presentmon_relative_time() {
+        let frames = vec![
+            TimedFrame { relative_time_ms: 0.0, frametime_ms: 16.67 },
+            TimedFrame { relative_time_ms: 16.67, frametime_ms: 16.67 },
+            TimedFrame { relative_time_ms: 33.34, frametime_ms: 33.33 },
+            TimedFrame { relative_time_ms: 66.67, frametime_ms: 33.33 },
+        ];
+        let (before, after) = split_frame_metrics(&frames, Some(33.34)).unwrap();
+        assert_eq!(before.frame_count, 2);
+        assert_eq!(after.frame_count, 2);
+        assert!((before.average_fps.unwrap() - 1000.0 / 16.67).abs() < 0.001);
+        assert!((after.average_fps.unwrap() - 1000.0 / 33.33).abs() < 0.001);
+    }
+
 }

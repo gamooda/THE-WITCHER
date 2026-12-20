@@ -15,6 +15,9 @@ const state = {
   optimizationMarkerTime: null,
   beforeSummary: null,
   afterSummary: null,
+  completedFrameMetrics: null,
+  completedBeforeFrameMetrics: null,
+  completedAfterFrameMetrics: null,
   hover: null,
   lastReport: ""
 };
@@ -200,6 +203,14 @@ function renderCompare() {
   const before = state.beforeSummary;
   const afterSamples = state.samples.slice(split);
   const after = summarizeSamples(afterSamples, before.stutters);
+  const applyFrameMetrics = (summary, metrics) => {
+    if (!metrics) return;
+    summary.fps = metrics.averageFps;
+    summary.low1Fps = metrics.low1Fps;
+    summary.frametimeMs = metrics.averageFrametimeMs;
+  };
+  applyFrameMetrics(before, state.completedBeforeFrameMetrics);
+  applyFrameMetrics(after, state.completedAfterFrameMetrics);
   state.afterSummary = after;
   const cell = value => value === null || value === undefined ? "—" : format(value, 1);
   const pair = (beforeValue, afterValue, label, suffix = "") => label + " " + deltaText(beforeValue, afterValue, 1, suffix);
@@ -211,19 +222,38 @@ function renderCompare() {
     ["Статтеры", String(before.stutters), afterSamples.length ? String(after.stutters) : "—", afterSamples.length ? deltaText(before.stutters, after.stutters, 0) : "—"]
   ];
   body.innerHTML = rows.map(row => "<tr><td>" + row[0] + "</td><td>" + row[1] + "</td><td>" + row[2] + "</td><td>" + row[3] + "</td></tr>").join("");
-  if (!afterSamples.length && !state.recording) {
+  const afterHasFrameData = Boolean(state.completedAfterFrameMetrics?.frameCount);
+  if (!afterSamples.length && !state.recording && !afterHasFrameData) {
     el("compareState").textContent = "Маркер установлен после завершения записи. Данных ПОСЛЕ нет — для сравнения начните запись до оптимизации.";
   } else if (!beforeSummaryHasData(before)) {
     el("compareState").textContent = "Маркер установлен, но данных ДО недостаточно. Продолжайте запись для фазы ПОСЛЕ.";
-  } else if (!afterSamples.length) {
+  } else if (!afterSamples.length && !afterHasFrameData) {
     el("compareState").textContent = "Маркер установлен. Ожидание первых сэмплов ПОСЛЕ оптимизации.";
   } else {
-    el("compareState").textContent = "ДО: " + split + " сэмплов · ПОСЛЕ: " + afterSamples.length + " · Δ рассчитана по текущим выборкам";
+    el("compareState").textContent = "ДО: " + split + " сэмплов · ПОСЛЕ: " + afterSamples.length + " · FPS/Frametime рассчитаны по кадрам PresentMon";
   }
 }
 
 function beforeSummaryHasData(summary) {
   return summary.fps !== null || summary.frametimeMs !== null;
+}
+
+function applyFinalFrameMetrics(result) {
+  const metrics = result?.frameMetrics;
+  if (!metrics) return;
+  state.completedFrameMetrics = metrics;
+  state.completedBeforeFrameMetrics = result.beforeFrameMetrics || null;
+  state.completedAfterFrameMetrics = result.afterFrameMetrics || null;
+  if (metrics.frameCount > 0) {
+    el("fpsValue").textContent = format(metrics.currentFps, 1);
+    el("avgFpsValue").textContent = format(metrics.averageFps, 1);
+    el("lowFpsValue").textContent = format(metrics.low1Fps, 1);
+    el("frameValue").textContent = format(metrics.currentFrametimeMs, 2);
+    el("fpsChartRange").textContent = metrics.frameCount + " кадров PresentMon";
+  }
+  finalizeOptimizationMarker();
+  renderCompare();
+  drawCharts();
 }
 
 function updateMetrics(m) {
@@ -526,6 +556,9 @@ async function startRecording() {
   state.optimizationMarkerTime = null;
   state.beforeSummary = null;
   state.afterSummary = null;
+  state.completedFrameMetrics = null;
+  state.completedBeforeFrameMetrics = null;
+  state.completedAfterFrameMetrics = null;
   state.hover = null;
   state.lastReport = "";
   el("copyReportButton").disabled = true;
@@ -551,6 +584,7 @@ async function stopRecording() {
     setRecording(false);
     el("analysisState").textContent = "Отчёт готов";
     el("analysisText").textContent = result.analysis;
+    applyFinalFrameMetrics(result);
     state.lastReport = result.reportText || "";
     el("copyReportButton").disabled = !state.lastReport;
     el("reportPaths").innerHTML = "";
@@ -620,6 +654,7 @@ listen("recording_finished", event => {
   const result = event.payload;
   el("analysisState").textContent = "Отчёт готов";
   el("analysisText").textContent = result.analysis;
+  applyFinalFrameMetrics(result);
   state.lastReport = result.reportText || state.lastReport;
   el("copyReportButton").disabled = !state.lastReport;
 });
